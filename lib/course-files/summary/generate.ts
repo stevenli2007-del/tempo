@@ -28,40 +28,29 @@ import {
   resolveDownloadUrl,
 } from '../fetch-content'
 import { loadDecryptedCredential } from '@/lib/canvas/credentials'
-import { extractSyllabusText } from '@/lib/extract'
-import { runStructured } from '@/lib/llm/run'
+import { extractSyllabusBlocks } from '@/lib/extract'
 import { sameInstant } from '@/lib/time'
 
+import { planSummaryChunks } from './chunk'
 import type { ExtractableExtension } from '@/lib/course-files/extractable'
 import type { SummaryLocale } from './locale'
-import type { StoredSummary } from './store'
-
-import {
-  SUMMARY_PROMPT_VERSION,
-  buildSummaryInput,
-  buildSummaryMessages,
-  summarySchema,
-  validateSummaryOutput,
-} from './prompt'
+import { DEFAULT_SUMMARY_PREFERENCES, preferencesKey } from './preferences'
+import type { SummaryPreferences } from './preferences'
+import { SUMMARY_PROMPT_VERSION } from './prompt'
+import type { FileSummaryPayload, SummaryCoverage } from './prompt'
 import { loadSummary, saveSummary } from './store'
-
+import type { StoredSummary } from './store'
+import { synthesizeSummary } from './synthesize'
 import type { createClient } from '@/lib/supabase/server'
 
 type ServerSupabase = Awaited<ReturnType<typeof createClient>>
-
-/** 写进 `llm_runs.purpose`（那列没有 CHECK 约束，新用途直接加字面量）。 */
-const PURPOSE = 'file_summary'
-
-// 下载上限 / 三道闸门 / 下载与换链都在 `../fetch-content`（P0-3-30 抽出的共用实现）：
-// 「一键总结」「自测卷」「大纲漂移」「本卡的 syllabus 一键导入」四条按需路径
-// 必须给出同一个"能不能读"的答案。
 
 /** `error_message` 上限（同 `llm_runs` 的纪律：精简、不含用户内容）。 */
 const ERROR_MESSAGE_MAX = 200
 
 /** 生成一次总结的最终结果（页面按 `status` 分三种画法）。 */
 export type SummaryOutcome =
-  | { status: 'ready'; summary: StoredSummary; cached: boolean }
+  | { status: 'ready'; summary: StoredSummary; cached: boolean; notes: string[] }
   /** 这个类型 Tempo 读不了（图片 / 音视频 / 旧版 Office）。**不是失败**，是能力边界。 */
   | { status: 'unsupported'; message: string }
   | { status: 'failed'; message: string }
@@ -165,6 +154,8 @@ export async function ensureFileSummary(params: {
   userId: string
   courseFileId: string
   locale: SummaryLocale
+  /** 总结偏好（白名单字段，见 `preferences.ts`）。不传则用默认档。 */
+  prefs?: SummaryPreferences
   /**
    * 页面已经查过一次时可直接传进来，省掉重复查同一行。
    * 不传则自己查 —— 独立脚本 / 后续批量调用不需要先构造它。
@@ -172,6 +163,8 @@ export async function ensureFileSummary(params: {
   target?: SummaryTarget
 }): Promise<SummaryOutcome> {
   const { supabase, userId, courseFileId, locale } = params
+  const prefs = params.prefs ?? DEFAULT_SUMMARY_PREFERENCES
+  const prefsKey = preferencesKey(prefs)
 
   let target = params.target ?? null
   if (!target) {
@@ -211,11 +204,20 @@ export async function ensureFileSummary(params: {
   }
 
   if (cached && sameInstant(cached.sourceModifiedAt, target.modifiedAt)) {
-    if (cached.status === 'ok') {
-      return { status: 'ready', summary: cached, cached: true }
+    // 🔴 v2 的三条失效判据：文件换了 / prompt 版本变了 / 偏好变了。
+    // 少判任何一条，用户都会看到一个"改了设置却没变化"或"旧格式的新总结"。
+    const fresh =
+      cached.promptVersion === SUMMARY_PROMPT_VERSION && cached.prefsKey === prefsKey
+    if (cached.status === 'ok' && fresh) {
+      return { status: 'ready', summary: cached, cached: true, notes: [] }
     }
-    // 上一次是确定性失败，且文件没变 → 直接复用那个结论，**不再打模型**。
-    return { status: 'failed', message: cached.errorMessage ?? '这份材料上次生成失败。' }
+    if (cached.status === 'failed') {
+      // 上一次是确定性失败，且文件没变 → 直接复用那个结论，**不再打模型**。
+      // ⚠️ 例外：prompt 版本或偏好变了 —— 那是"换了一种做法"，值得再试一次。
+      if (fresh) {
+        return { status: 'failed', message: cached.errorMessage ?? '这份材料上次生成失败。' }
+      }
+    }
   }
 
   // ---------- 2) 凭据 ----------
@@ -249,83 +251,98 @@ export async function ensureFileSummary(params: {
         target,
         locale,
         ext,
+        prefsKey,
         message: download.message,
       })
     }
     return { status: 'failed', message: download.message }
   }
 
-  // ---------- 5) 抽文本 ----------
-  const extracted = await extractSyllabusText(ext, download.bytes)
-  if (extracted.status !== 'extracted' || extracted.text === null) {
+  // ---------- 5) 抽文本（**带定位**：页 / 幻灯片 / 文本块） ----------
+  // 用 `extractSyllabusBlocks` 而不是 `extractSyllabusText`：v2 的引用定位全靠块边界，
+  // 拼成一大坨字符串之后页码就永久没了（事后怎么猜都是编的，见 `lib/extract.ts`）。
+  const extracted = await extractSyllabusBlocks(ext, download.bytes)
+  if (extracted.status !== 'extracted' || extracted.text === null || extracted.blocks.length === 0) {
     const message = extracted.error ?? '这份文件抽不出文字。'
     // 「扫描件 / 图片型 PDF」是**确定性**的：同一个文件再抽一次还是空的。
-    await persistFailure({ supabase, target, locale, ext, message })
+    await persistFailure({ supabase, target, locale, ext, prefsKey, message })
     return { status: 'failed', message }
   }
 
-  // ---------- 6) 调模型 ----------
-  const input = buildSummaryInput({
-    fileName: target.displayName,
-    folderPath: target.folderPath,
-    courseName: target.courseName,
-    text: extracted.text,
-  })
+  // ---------- 6) 分块计划（长文走 map-reduce，不再 slice 前缀） ----------
+  const plan = planSummaryChunks(extracted.blocks, { locatorKind: extracted.locatorKind })
+  const sourceChars = extracted.text.length
 
-  const result = await runStructured<unknown>({
+  if (plan.chunks.length === 0) {
+    // 抽取层说"有文字"但分块器算不出任何一块 —— 理论上不会发生，
+    // 真发生了就照失败处理，绝不拿一个空 plan 去打模型（那会花一次钱换个报错）。
+    await persistFailure({
+      supabase, target, locale, ext, prefsKey,
+      message: '这份材料分不出可读的段落。',
+      pageCount: extracted.pageCount,
+      source: { sourceChars, truncated: false, coverage: null },
+    })
+    return { status: 'failed', message: '这份材料分不出可读的段落。' }
+  }
+
+  // ---------- 7) 调模型（single / map-reduce） ----------
+  const synthesized = await synthesizeSummary({
     userId,
-    purpose: PURPOSE,
-    promptVersion: SUMMARY_PROMPT_VERSION,
-    capability: 'text',
-    schema: summarySchema(),
-    schemaName: 'CourseFileSummary',
-    messages: buildSummaryMessages(input),
-    // 要的是**忠实复述**不是创作：温度高一点就会补出材料里没写的学科知识。
-    temperature: 0,
-    maxOutputTokens: 900,
+    meta: {
+      fileName: target.displayName,
+      folderPath: target.folderPath,
+      courseName: target.courseName,
+    },
+    plan,
+    prefs,
   })
 
-  if (!result.ok) {
-    const message = `${result.error.code}: ${result.error.message}`.slice(0, ERROR_MESSAGE_MAX)
-    // ⚠️ 模型调用失败**不落 failed 行**：429/超时/5xx 下次可能就好了。
-    // 只有"模型稳定地给不出符合 schema 的结果"才值得拉黑（下面那条分支）。
-    console.error('[file-summary] 调用模型失败:', target.id, message)
-    if (result.error.code === 'schema_mismatch' || result.error.code === 'refused') {
-      await persistFailure({ supabase, target, locale, ext, message, pageCount: extracted.pageCount, input })
+  if (!synthesized.ok) {
+    // ⚠️ 暂时性失败（429 / 超时 / 5xx）**不落 failed 行**：下次点开可能就好了。
+    // 确定性失败（模型稳定给不出符合 schema 的结果）才落行、不再重试。
+    console.error('[file-summary] 生成失败:', target.id, synthesized.message)
+    if (synthesized.permanent) {
+      await persistFailure({
+        supabase, target, locale, ext, prefsKey,
+        message: synthesized.message,
+        pageCount: extracted.pageCount,
+        source: { sourceChars, truncated: false, coverage: null },
+      })
+      return {
+        status: 'failed',
+        message: `AI 没能读出这份材料的内容（${synthesized.message}）。`,
+      }
     }
-    return { status: 'failed', message: `AI 总结失败：${result.error.message}` }
+    return { status: 'failed', message: `AI 总结失败：${synthesized.message}` }
   }
 
-  const validated = validateSummaryOutput(result.data)
-  if (!validated.ok) {
-    const message = validated.message.slice(0, ERROR_MESSAGE_MAX)
-    await persistFailure({ supabase, target, locale, ext, message, pageCount: extracted.pageCount, input })
-    return { status: 'failed', message: `AI 没能读出这份材料的内容（${validated.message}）。` }
+  const { coverage } = synthesized
+
+  if (synthesized.dropped > 0) {
+    // 不拦（已写的照常展示），但留痕："模型开始写废话 / 编页码"是 prompt 该修的早期信号。
+    console.warn(`[file-summary] 模型多写或编了 ${synthesized.dropped} 条，已丢弃:`, target.id)
   }
 
-  if (validated.dropped > 0) {
-    // 不拦（已写的照常展示），但留痕："模型开始写超量条目"是 prompt 该修的早期信号。
-    console.warn(`[file-summary] 模型多写了 ${validated.dropped} 条，已丢弃:`, target.id)
-  }
-
-  // ---------- 7) 落库 ----------
+  // ---------- 8) 落库 ----------
   const saved = await saveSummary({
     supabase,
     courseFileId: target.id,
     locale,
     status: 'ok',
-    payload: validated.value,
-    sourceChars: input.sourceChars,
-    sourceTruncated: input.truncated,
+    payload: synthesized.payload,
+    sourceChars,
+    sourceTruncated: coverage.droppedBlocks > 0,
     pageCount: extracted.pageCount,
     extractMethod: extracted.method,
     sourceModifiedAt: target.modifiedAt,
-    model: result.usage.model,
+    model: synthesized.model,
     errorMessage: null,
+    promptVersion: SUMMARY_PROMPT_VERSION,
+    prefsKey,
+    coverage,
   })
   if (saved.error) {
     // 写不进去 = 这次白算（下次还要重算）。降级继续：本次结果照样给用户看，但日志要响。
-    // 典型原因是迁移没跑 —— 那种情况下 `loadSummary` 已经先报错了，这里多半是权限/连接问题。
     console.error('[file-summary] 写入缓存失败（本次结果仍会显示，但下次会重算）:', saved.error)
   }
 
@@ -333,17 +350,34 @@ export async function ensureFileSummary(params: {
     status: 'ready',
     summary: {
       status: 'ok',
-      payload: validated.value,
-      sourceChars: input.sourceChars,
-      sourceTruncated: input.truncated,
+      payload: synthesized.payload,
+      sourceChars,
+      sourceTruncated: coverage.droppedBlocks > 0,
       pageCount: extracted.pageCount,
       extractMethod: extracted.method,
       sourceModifiedAt: target.modifiedAt,
-      model: result.usage.model,
+      model: synthesized.model,
       errorMessage: null,
+      promptVersion: SUMMARY_PROMPT_VERSION,
+      prefsKey,
+      coverage,
       createdAt: new Date().toISOString(),
     },
     cached: false,
+    notes: synthesized.notes,
+  }
+}
+
+/** 失败行也要写一个**形状合法**的空载荷（jsonb 列不允许 null-content 的意外形状）。 */
+function emptyPayload(): FileSummaryPayload {
+  return {
+    overview: '',
+    materialType: 'other',
+    highlights: [],
+    sections: [],
+    keyTerms: [],
+    formulas: [],
+    cautions: [],
   }
 }
 
@@ -353,24 +387,29 @@ async function persistFailure(params: {
   target: SummaryTarget
   locale: SummaryLocale
   ext: ExtractableExtension
+  prefsKey: string
   message: string
   pageCount?: number | null
-  input?: { sourceChars: number; truncated: boolean }
+  source?: { sourceChars: number; truncated: boolean; coverage: SummaryCoverage | null }
 }): Promise<void> {
   const { error } = await saveSummary({
     supabase: params.supabase,
     courseFileId: params.target.id,
     locale: params.locale,
     status: 'failed',
-    payload: { overview: '', points: [], formulas: [] },
-    sourceChars: params.input?.sourceChars ?? 0,
-    sourceTruncated: params.input?.truncated ?? false,
+    payload: emptyPayload(),
+    sourceChars: params.source?.sourceChars ?? 0,
+    sourceTruncated: params.source?.truncated ?? false,
     pageCount: params.pageCount ?? null,
     extractMethod: params.ext,
     // 记下**当时的**文件版本：文件一换就该重试，而不是永远记着旧结论。
     sourceModifiedAt: params.target.modifiedAt,
     model: null,
     errorMessage: params.message.slice(0, ERROR_MESSAGE_MAX),
+    // 🔴 失败行也要带版本与偏好键：否则"用 v1 失败过"会挡住"用 v2 再试一次"。
+    promptVersion: SUMMARY_PROMPT_VERSION,
+    prefsKey: params.prefsKey,
+    coverage: params.source?.coverage ?? null,
   })
 
   if (error) {

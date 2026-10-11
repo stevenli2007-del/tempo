@@ -33,13 +33,11 @@ import {
 import { detectExtractableExtension, unsupportedReason } from "@/lib/course-files/extractable"
 import { buildFileTree, formatFileSize } from "@/lib/course-files/grouping"
 import {
-  MAX_ITEM_CHARS,
-  MAX_POINTS,
-  MAX_SOURCE_CHARS,
-  buildSummaryInput,
   buildSummaryMessages,
+  coverageLineForModel,
   validateSummaryOutput,
 } from "@/lib/course-files/summary/prompt"
+import { DEFAULT_SUMMARY_PREFERENCES } from "@/lib/course-files/summary/preferences"
 import type { CourseFileView } from "@/lib/course-files/grouping"
 
 let passed = 0
@@ -410,111 +408,221 @@ console.log("detectExtractableExtension（能不能读 ≠ 名字里有没有后
 }
 
 console.log("")
-console.log("buildSummaryInput / buildSummaryMessages / validateSummaryOutput（一键总结的判定层）")
+console.log("buildSummaryMessages / coverageLineForModel / validateSummaryOutput（一键总结 v2 的判定层）")
 {
-  const short = buildSummaryInput({
+  const PREFS = DEFAULT_SUMMARY_PREFERENCES
+  const LOCATORS = ["第 1 页", "第 2 页"]
+
+  const short = buildSummaryMessages({
     fileName: "a.pdf",
     folderPath: "Unit 1",
     courseName: "Chem 1A",
     text: "abc",
+    prefs: PREFS,
+    locators: LOCATORS,
+    locatorKind: "page",
+    coverageLine: "",
   })
-  check("短文本不截断", short.truncated === false && short.text === "abc" && short.sourceChars === 3)
-
-  const long = buildSummaryInput({
-    fileName: "a.pdf",
-    folderPath: "",
-    courseName: "Chem 1A",
-    text: "x".repeat(MAX_SOURCE_CHARS + 500),
-  })
-  check(
-    "超长文本被截断到上限",
-    long.truncated === true && long.text.length === MAX_SOURCE_CHARS,
-    String(long.text.length),
-  )
-  check(
-    "🔴 截断后 sourceChars 仍记原始长度（否则界面没法如实说「共 N 字」）",
-    long.sourceChars === MAX_SOURCE_CHARS + 500,
-    String(long.sourceChars),
-  )
-
-  const messages = buildSummaryMessages(short)
   check(
     "两条消息：system + user",
-    messages.length === 2 && messages[0].role === "system" && messages[1].role === "user",
+    short.length === 2 && short[0].role === "system" && short[1].role === "user",
   )
-  const systemText = String(messages[0].content)
+  const systemText = String(short[0].content)
   check("system 写了「只依据给出的文字」（防补常识）", systemText.includes("只依据给出的文字"))
-  check("system 禁止声称覆盖全部", systemText.includes("不要声称覆盖了全部内容"))
+  check("system 禁止声称覆盖没给到的部分", systemText.includes("不要声称覆盖了没给你的部分"))
   check("system 要求术语/公式照抄", systemText.includes("照原文抄写"))
+  check("🔴 引用定位只认给定的标签（防编页码）", systemText.includes("第 1 页"))
+  check(
+    "🔴 偏好冲突时以硬性规则为准（防 focus 覆盖安全约束）",
+    systemText.includes("以硬性规则为准"),
+  )
 
-  const userText = String(messages[1].content)
+  const userText = String(short[1].content)
   check("user 带上文件名与课程", userText.includes("a.pdf") && userText.includes("Chem 1A"))
   check("user 带上文件夹位置", userText.includes("Unit 1"))
-  check("没截断时不出覆盖警告", !userText.includes("不代表全部内容"))
+  check("完整覆盖时不加覆盖警告", !userText.includes("不要声称覆盖了全部内容"))
+
   check(
-    "🔴 截断时 user 里必须带覆盖警告",
-    String(buildSummaryMessages(long)[1].content).includes("不代表全部内容"),
+    "🔴 不完整覆盖时 user 里必须带覆盖警告",
+    coverageLineForModel({
+      mode: "chunked",
+      chunkCount: 2,
+      coveredTokens: 100,
+      totalTokens: 300,
+      droppedBlocks: 3,
+      firstLocator: "第 1 页",
+      lastLocator: "第 48 页",
+      locatorKind: "page",
+    }).includes("不要声称覆盖了全部内容"),
   )
 
-  const good = validateSummaryOutput({ overview: "讲了 VSEPR", points: ["p1", "p2"], formulas: ["Ksp"] })
+  const good = validateSummaryOutput(
+    {
+      overview: "讲了 VSEPR",
+      materialType: "slides",
+      highlights: ["p1", "p2"],
+      sections: [
+        {
+          heading: "分子构型",
+          kind: "concepts",
+          items: ["i1"],
+          table: null,
+          sourceLocators: ["第 1 页"],
+        },
+      ],
+      keyTerms: [{ term: "VSEPR", gloss: "价层电子对互斥" }],
+      formulas: ["Ksp"],
+      cautions: [],
+    },
+    LOCATORS,
+    PREFS,
+  )
   check(
-    "合法输出通过并计数为 0",
-    good.ok === true && good.value.points.length === 2 && good.value.formulas.length === 1 && good.dropped === 0,
+    "合法输出通过且计数为 0",
+    good.ok === true && good.value.highlights.length === 2 && good.value.formulas.length === 1 && good.dropped === 0,
   )
 
-  const messy = validateSummaryOutput({
-    overview: "  x  ",
-    points: ["a", "", 3, null, "b"],
-    formulas: "不是数组",
-  })
+  const messy = validateSummaryOutput(
+    {
+      overview: "  x  ",
+      materialType: "不存在的类型",
+      highlights: ["a", "", 3, null, "b"],
+      sections: [{ heading: "  ", kind: "乱写", items: "不是数组", table: "不是表", sourceLocators: "x" }],
+      keyTerms: "不是数组",
+      formulas: [],
+      cautions: [],
+    },
+    LOCATORS,
+    PREFS,
+  )
   check(
     "非字符串与空串被丢掉",
-    messy.ok === true && messy.value.points.join() === "a,b",
-    messy.ok ? messy.value.points.join() : "n/a",
+    messy.ok === true && messy.value.highlights.join() === "a,b",
+    messy.ok ? messy.value.highlights.join() : "n/a",
   )
-  check("公式不是数组时降级为空数组（不是整次失败）", messy.ok === true && messy.value.formulas.length === 0)
+  check("未知 materialType 回落 other（不是整次失败）", messy.ok === true && messy.value.materialType === "other")
+  check("未知 kind 回落 notes", messy.ok === true && messy.value.sections.length === 0)
   check("overview 去首尾空白", messy.ok === true && messy.value.overview === "x")
 
-  const overflow = validateSummaryOutput({
-    overview: "x",
-    points: Array.from({ length: MAX_POINTS + 3 }, (_, i) => `p${i}`),
-    formulas: [],
-  })
+  const fakeLocator = validateSummaryOutput(
+    {
+      overview: "x",
+      materialType: "notes",
+      highlights: [],
+      sections: [
+        { heading: "h", kind: "concepts", items: [], table: null, sourceLocators: ["第 1 页", "第 99 页"] },
+      ],
+      keyTerms: [],
+      formulas: [],
+      cautions: [],
+    },
+    LOCATORS,
+    PREFS,
+  )
   check(
-    "超量要点被裁到上限",
-    overflow.ok === true && overflow.value.points.length === MAX_POINTS,
-    overflow.ok ? String(overflow.value.points.length) : "n/a",
+    "🔴 模型编的页码被丢掉（只留抽取层给过的）",
+    fakeLocator.ok === true &&
+      fakeLocator.value.sections[0].sourceLocators.join() === "第 1 页",
+    fakeLocator.ok ? fakeLocator.value.sections[0].sourceLocators.join() : "n/a",
+  )
+  check(
+    "🔴 丢掉的编造页码要计数上报",
+    fakeLocator.ok === true && fakeLocator.dropped === 1,
+    fakeLocator.ok ? String(fakeLocator.dropped) : "n/a",
+  )
+
+  const overflow = validateSummaryOutput(
+    {
+      overview: "x",
+      materialType: "notes",
+      highlights: Array.from({ length: 20 }, (_, i) => `p${i}`),
+      sections: [],
+      keyTerms: [],
+      formulas: [],
+      cautions: [],
+    },
+    LOCATORS,
+    PREFS,
+  )
+  check(
+    "超量要点被裁到档位上限",
+    overflow.ok === true && overflow.value.highlights.length === 6,
+    overflow.ok ? String(overflow.value.highlights.length) : "n/a",
   )
   check(
     "🔴 裁掉多少要计数上报（不报就没人发现模型开始写废话）",
-    overflow.ok === true && overflow.dropped === 3,
+    overflow.ok === true && overflow.dropped === 14,
     overflow.ok ? String(overflow.dropped) : "n/a",
   )
 
-  const longItem = validateSummaryOutput({
-    overview: "x",
-    points: ["y".repeat(MAX_ITEM_CHARS + 50)],
-    formulas: [],
-  })
+  const brief = validateSummaryOutput(
+    {
+      overview: "x",
+      materialType: "notes",
+      highlights: Array.from({ length: 20 }, (_, i) => `p${i}`),
+      sections: [],
+      keyTerms: [],
+      formulas: [],
+      cautions: [],
+    },
+    LOCATORS,
+    { ...PREFS, detail: "brief" },
+  )
   check(
-    "单条超长被截到上限",
-    longItem.ok === true && longItem.value.points[0].length === MAX_ITEM_CHARS,
+    "简要档位裁到 4 条（详略真的生效）",
+    brief.ok === true && brief.value.highlights.length === 4,
+  )
+
+  const ragged = validateSummaryOutput(
+    {
+      overview: "x",
+      materialType: "notes",
+      highlights: [],
+      sections: [
+        {
+          heading: "参数表",
+          kind: "table",
+          items: [],
+          table: { columns: ["a", "b"], rows: [["1"], ["1", "2", "3"]] },
+          sourceLocators: [],
+        },
+      ],
+      keyTerms: [],
+      formulas: [],
+      cautions: [],
+    },
+    LOCATORS,
+    PREFS,
+  )
+  check(
+    "表格被补成矩形（短行补空、长行裁掉）",
+    ragged.ok === true &&
+      ragged.value.sections[0].table?.rows[0].join("|") === "1|" &&
+      ragged.value.sections[0].table?.rows[1].join("|") === "1|2",
+    ragged.ok ? JSON.stringify(ragged.value.sections[0].table) : "n/a",
   )
 
   check(
-    "🔴 三者全空 → 失败（模型什么都没读出来，落 failed 不再重试）",
-    validateSummaryOutput({ overview: "", points: [], formulas: [] }).ok === false,
+    "🔴 所有栏位全空 → 失败（模型什么都没读出来，落 failed 不再重试）",
+    validateSummaryOutput(
+      { overview: "", materialType: "other", highlights: [], sections: [], keyTerms: [], formulas: [], cautions: [] },
+      LOCATORS,
+      PREFS,
+    ).ok === false,
   )
   check(
     "全空白的字符串也算空",
-    validateSummaryOutput({ overview: " ", points: ["  "], formulas: [] }).ok === false,
+    validateSummaryOutput(
+      { overview: " ", materialType: "other", highlights: ["  "], sections: [], keyTerms: [], formulas: [], cautions: [] },
+      LOCATORS,
+      PREFS,
+    ).ok === false,
   )
-  check("不是对象 → 失败", validateSummaryOutput("一段话").ok === false)
-  check("数组 → 失败", validateSummaryOutput([1, 2]).ok === false)
-  check("null → 失败", validateSummaryOutput(null).ok === false)
+  check("不是对象 → 失败", validateSummaryOutput("一段话", LOCATORS, PREFS).ok === false)
+  check("数组 → 失败", validateSummaryOutput([1, 2], LOCATORS, PREFS).ok === false)
+  check("null → 失败", validateSummaryOutput(null, LOCATORS, PREFS).ok === false)
 }
 
-console.log("")
 console.log("formatFileSize（null 不是 0）")
 {
   check("null → null", formatFileSize(null) === null)

@@ -32,15 +32,11 @@ import {
   loadSummaryTarget,
   resolveDownloadUrl,
 } from '@/lib/course-files/summary/generate'
-import {
-  SUMMARY_PROMPT_VERSION,
-  buildSummaryInput,
-  buildSummaryMessages,
-  summarySchema,
-  validateSummaryOutput,
-} from '@/lib/course-files/summary/prompt'
-import { extractSyllabusText } from '@/lib/extract'
-import { runStructured } from '@/lib/llm/run'
+import { planSummaryChunks, plannedLocators } from '@/lib/course-files/summary/chunk'
+import { SUMMARY_PROMPT_VERSION, describeCoverage } from '@/lib/course-files/summary/prompt'
+import { DEFAULT_SUMMARY_PREFERENCES } from '@/lib/course-files/summary/preferences'
+import { synthesizeSummary } from '@/lib/course-files/summary/synthesize'
+import { extractSyllabusBlocks } from '@/lib/extract'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
@@ -165,64 +161,79 @@ async function main(): Promise<void> {
     }
     console.log(`   下载 ${download.bytes.byteLength} 字节`)
 
-    const extracted = await extractSyllabusText(ext, download.bytes)
+    const extracted = await extractSyllabusBlocks(ext, download.bytes)
     if (extracted.status !== 'extracted' || extracted.text === null) {
       console.log(`   ⏭ 抽文本失败：${extracted.error}\n`)
       continue
     }
     console.log(
-      `   抽取：${extracted.method} · ${extracted.pageCount ?? '-'} 页 · ${extracted.text.length} 字`,
+      `   抽取：${extracted.method} · ${extracted.pageCount ?? '-'} 页 · ${extracted.text.length} 字 · ` +
+        `定位=${extracted.locatorKind ?? '无'} · ${extracted.blocks.length} 块`,
     )
 
-    const input = buildSummaryInput({
-      fileName: target.displayName,
-      folderPath: target.folderPath,
-      courseName: target.courseName,
-      text: extracted.text,
-    })
+    // 🔴 与线上同一份分块器 + 同一份模型编排（不是"探针里另写一遍"）。
+    const plan = planSummaryChunks(extracted.blocks, { locatorKind: extracted.locatorKind })
+    console.log(
+      `   分块：${plan.mode} · ${plan.chunks.length} 块 · ` +
+        `估算 ${plan.coveredTokens}/${plan.totalTokens} tokens · 放弃 ${plan.droppedBlocks} 块`,
+    )
+    for (const chunk of plan.chunks) {
+      console.log(`     - ${chunk.label}（${chunk.tokens} tokens）`)
+    }
 
     const startedAt = Date.now()
-    const result = await runStructured<unknown>({
+    const synthesized = await synthesizeSummary({
       userId: 'probe-local',
-      purpose: 'probe_file_summary',
-      promptVersion: SUMMARY_PROMPT_VERSION,
+      meta: {
+        fileName: target.displayName,
+        folderPath: target.folderPath,
+        courseName: target.courseName,
+      },
+      plan,
+      prefs: DEFAULT_SUMMARY_PREFERENCES,
       // 🔴 不写 llm_runs：脚本没有请求上下文，也不该往审计表里插噪音。
       record: false,
-      capability: 'text',
-      schema: summarySchema(),
-      schemaName: 'CourseFileSummary',
-      messages: buildSummaryMessages(input),
-      temperature: 0,
-      maxOutputTokens: 900,
     })
     const elapsed = Date.now() - startedAt
 
-    if (!result.ok) {
-      console.log(`   ❌ 模型失败：${result.error.code} ${result.error.message}\n`)
+    if (!synthesized.ok) {
+      console.log(
+        `   ❌ 生成失败（permanent=${synthesized.permanent}）：${synthesized.message}\n`,
+      )
       continue
     }
 
-    const validated = validateSummaryOutput(result.data)
-    if (!validated.ok) {
-      console.log(`   ❌ 校验不过：${validated.message}\n`)
-      continue
-    }
-
-    const { overview, points, formulas } = validated.value
-    console.log(
-      `   模型：${result.usage.model} · ${elapsed}ms · ` +
-        `in=${result.usage.inputTokens ?? '-'} out=${result.usage.outputTokens ?? '-'}`,
-    )
+    const { overview, highlights, sections, keyTerms, formulas, cautions } = synthesized.payload
+    console.log(`   耗时：${elapsed}ms · prompt ${SUMMARY_PROMPT_VERSION}`)
+    console.log(`   覆盖：${describeCoverage(synthesized.coverage)}`)
+    console.log(`   类型：${synthesized.payload.materialType}`)
     console.log(`   概述：${overview || '(空)'}`)
-    console.log(`   要点 ${points.length} 条：`)
-    for (const point of points) console.log(`     - ${point}`)
+    console.log(`   要点 ${highlights.length} 条：`)
+    for (const point of highlights) console.log(`     - ${point}`)
+    for (const section of sections) {
+      console.log(
+        `   ▸ ${section.heading}（${section.kind}）` +
+          (section.sourceLocators.length > 0 ? ` [${section.sourceLocators.join(' · ')}]` : ''),
+      )
+      for (const item of section.items) console.log(`       · ${item}`)
+      if (section.table !== null) {
+        console.log(`       表头：${section.table.columns.join(' | ')}（${section.table.rows.length} 行）`)
+      }
+    }
+    if (keyTerms.length > 0) {
+      console.log(`   术语 ${keyTerms.length} 条：${keyTerms.map((t) => t.term).join(' | ')}`)
+    }
     if (formulas.length > 0) {
-      console.log(`   公式/术语 ${formulas.length} 条：${formulas.join(' | ')}`)
+      console.log(`   公式/常数 ${formulas.length} 条：${formulas.join(' | ')}`)
     }
-    if (validated.dropped > 0) console.log(`   ⚠️ 丢弃超量条目 ${validated.dropped} 条`)
-    if (input.truncated) {
-      console.log(`   ⚠️ 材料被截断：共 ${input.sourceChars} 字，只用了前 ${input.text.length} 字`)
+    if (cautions.length > 0) {
+      console.log(`   ⚠️ 安全/易错 ${cautions.length} 条：${cautions.join(' | ')}`)
     }
+    if (synthesized.dropped > 0) console.log(`   ⚠️ 丢弃/裁掉 ${synthesized.dropped} 条`)
+    if (synthesized.notes.length > 0) {
+      for (const note of synthesized.notes) console.log(`   ⚠️ ${note}`)
+    }
+    console.log(`   引用白名单共 ${plannedLocators(plan).length} 个定位标签`)
     console.log('')
   }
 

@@ -56,7 +56,8 @@
 | `parse_corrections` | 用户修正记录（存 diff） | ✅ |
 | `usage_events` | 行为事件埋点（7 日回访 / token 续期完成率） | ✅（P0-3-1 新增） |
 | `course_files` | 课程资料索引（Canvas 文件**元数据**，P0-3-19） | ✅（P0-3-19 新增） |
-| `file_summaries` | 单文件「一键总结」缓存（结构化提要，**不含课件原文**，P0-3-19b） | ✅（P0-3-19b 新增） |
+| `file_summaries` | 单文件「一键总结」缓存（结构化总结，**不含课件原文**，P0-3-19b；P1-1 起为 v2 结构） | ✅（P0-3-19b 新增，P1-1 加三列） |
+| `summary_preferences` | 用户级总结偏好（模板化：详略 / emoji / 一句侧重，**不是**任意 system prompt） | ✅（P1-1 新增） |
 | `email_inbound_events` | 邮件入站事件账（按退订 token 定位用户 + webhook 动作审计，仅本人可读 / service_role 写） | ✅（P0-3-11 新增） |
 | `messages` | 消息栏 · 系统提案收件箱（`type` 白名单 + `payload jsonb`，`pending/accepted/dismissed/undone`） | ✅（P0-3-18 新增，P0-3-26 扩 `undone`） |
 | `course_announcements` | Canvas 公告进站账（去重键 `course_id + canvas_announcement_id`，`body_text` 只存清洗后纯文本） | ✅（P0-3-25 新增） |
@@ -460,33 +461,44 @@ CREATE UNIQUE INDEX course_files_course_file_unique
 >
 > ⚠️ **P0-3-2 删账号的级联**：`course_id` 已 `ON DELETE CASCADE`，删课程即清空本课程的资料索引。
 
-### 3.16 `file_summaries`（单文件「一键总结」缓存，P0-3-19b 新增）
+### 3.16 `file_summaries`（单文件「一键总结」缓存，P0-3-19b 新增 · **v2 改结构**，P1-1）
 
-用户在某个文件上点「一键总结」后，模型给出的**结构化提要**（概述 / 要点 / 公式术语）。
+用户在某个文件上点「一键总结」后，模型给出的**结构化总结**。
 一份文件 + 一种语言一行，一次生成永久复用。
 
-> 🔴 **它不存课件内容**。`summary` 列里只有**模型生成的概述与要点**；
+> 🔴 **它不存课件内容**。`summary` 列里只有**模型生成的概述与小节**；
 > 抽出来的文本只存在于那次请求的内存里，**不落库、不进 Storage**。
 > 「不下载内容」这条红线在 3-19 里指的是**索引路径**（同步时一个字节都不下）——
 > 按需路径允许读**那一个**文件，但读到的原文不留副本。见 **ADR-026**。
+
+> **v2（P1-1，迁移 `20261010000000_summary_v2.sql`）**：`summary` 的形状从
+> `{ overview, points[], formulas[] }` 换成
+> `{ overview, materialType, highlights[], sections[]{heading,kind,items,table,sourceLocators}, keyTerms[], formulas[], cautions[] }`，
+> 并新增 `prompt_version` / `prefs_key` / `coverage` 三列。
+> 🔴 **旧行不会被当新格式渲染**：`prompt_version` 不同的行一律重算（默认值 `'v1'` 正好把存量行判为旧版）。
 
 | 字段名 | 类型 | 说明 |
 |---|---|---|
 | `course_file_id` | uuid (FK → course_files.id, **ON DELETE CASCADE**, PK 之一) | 归属（本表无 `user_id`，RLS 经 `course_files → courses` 反查） |
 | `locale` | text (PK 之一) | 总结语言（`zh-CN` / `en`，白名单在 `lib/course-files/summary/locale.ts`）。**无 CHECK** —— 它只是数据标签，加语言不该被迁移卡住 |
 | `status` | text | `ok` / `failed`（有 CHECK，因为它是**代码分支**）。`failed` 行保留的意义 = **别再重试** |
-| `summary` | jsonb | `{ overview, points[], formulas[] }`。**只含模型输出，绝不含原文** |
-| `source_chars` | integer | 抽取到多少字符（截断前） |
-| `source_truncated` | boolean | 是否因过长被截断 —— 为真时界面**必须**标「不覆盖全篇」 |
+| `summary` | jsonb | v2 载荷（见上）。**只含模型输出，绝不含原文** |
+| `source_chars` | integer | 抽取到多少字符（进模型之前的原始量） |
+| `source_truncated` | boolean | 是否有内容没被纳入（`coverage.droppedBlocks > 0`）—— 为真时界面**必须**说清覆盖到哪 |
 | `page_count` | integer (nullable) | PDF 页数；docx / pptx 为 null（**不是 0**） |
 | `extract_method` | text (nullable) | 用了哪个抽取器（`pdf_text` / `docx` / `pptx`） |
 | `source_modified_at` | timestamptz (nullable) | 生成时该文件在 Canvas 的 `modified_at`；与当前值不同 = 老师换过文件 = **重算** |
 | `model` | text (nullable) | 实际服务的模型名（同 `llm_runs` 的纪律：记实际值，不记别名） |
 | `error_message` | text (nullable) | 失败原因（精简、**不含课件内容**） |
+| `prompt_version` | text (**P1-1**) | 生成时的 prompt 版本（`v1` / `v2`）。**缓存失效判据之一**：与代码常量不同 = 重算 |
+| `prefs_key` | text (**P1-1**) | 生成时的偏好键（`detail|emoji|focus`）。**缓存失效判据之一**：用户改偏好即重算 |
+| `coverage` | jsonb (**P1-1**, nullable) | 覆盖事实 `{ mode, chunkCount, coveredTokens, totalTokens, droppedBlocks, firstLocator, lastLocator, locatorKind }`。**只含定位标签与计数，不含原文** |
 | `created_at` / `updated_at` | timestamptz | |
 
 **主键**：`PRIMARY KEY (course_file_id, locale)` —— 并发点开或流式渲染重入时靠它收敛，
 不会出现「同一份文件两条总结」。
+
+**缓存可用 = 三条同时成立**：`source_modified_at` 未变 **且** `prompt_version` 相同 **且** `prefs_key` 相同。
 
 > 🔴 **失败也落一行**（`status = 'failed'`）：缓存表的第二职责是"别反复重试"。
 > 但只有**确定性失败**才落行（扫描件没有文字层、模型稳定给不出结果）；
@@ -496,6 +508,28 @@ CREATE UNIQUE INDEX course_files_course_file_unique
 >
 > ⚠️ **P0-3-2 删账号的级联**：经 `course_files → courses` 两级 `ON DELETE CASCADE`，
 > 删账号（删 `profiles` → 删 `courses`）即清空本表。
+
+---
+
+### 3.16b `summary_preferences`（用户级总结偏好，P1-1 新增）
+
+用户对「一键总结」的偏好：详略、emoji、一句额外侧重。**对所有课程生效**。
+
+> 🔴 **这是"模板化偏好"，不是任意 system prompt**（选型理由见 **ADR-028**）：
+> 字段只有三个、取值受白名单约束，`focus` 限 200 字且换行被压平，
+> 拼进 prompt 时明确标注「与硬性规则冲突时以硬性规则为准」。
+
+| 字段名 | 类型 | 说明 |
+|---|---|---|
+| `user_id` | uuid (PK, FK → profiles.id, ON DELETE CASCADE) | 归属。RLS 判据只有一条：`user_id = auth.uid()` |
+| `detail` | text (**有 CHECK**: `brief`/`standard`/`detailed`) | 详略档位，决定条数与长度上限。**有 CHECK** —— 它是**代码分支**（决定裁剪上限），不是自由标签 |
+| `emoji` | boolean | 小节标题是否允许带 emoji |
+| `focus` | text (**CHECK**: `char_length <= 200`) | 用户的一句额外侧重。**只影响组织与详略**，不得覆盖"只依据材料"等硬性规则 |
+| `created_at` / `updated_at` | timestamptz | |
+
+> 偏好一改，`file_summaries.prefs_key` 就对不上 → 旧总结失效重算。
+> 读这张表失败（迁移没跑）时**回落默认档、不让总结功能挂掉** —— 与"读缓存失败要 fail loud"
+> 是相反的取舍：后者的后果是静默重复烧钱，前者的后果只是用默认档。
 
 ---
 
@@ -837,3 +871,4 @@ syllabus 可能含教师姓名、office hour 地址、评分细则等个人信�
 | 2026-09-18 | **新增 §3.17 `practice_tests` + §3.18 `practice_test_explanations` 两张表**（P0-3-23，迁移 `20260924000000_practice_tests.sql`）—— 自测卷与逐题讲解的缓存。`practice_tests` 的唯一键落在 **`exam_file_id`**（一份试卷永远只有一张当前有效的自测卷 → 关掉"同一份试卷两条卷子"这种无法解释的状态）；`answer_key_file_id` 是**第二个刻意的非 CASCADE 例外**（`ON DELETE SET NULL`：答案文件被删时卷子不该跟着消失，只是从此每题都没答案，界面如实标注）；**差量判据是两个 `modified_at`**（试卷 + 答案各一个，任一不同即重算 —— 老师换掉答案 key 时，旧卷子的答案是**过期的谎话**，比"没有答案"严重得多）。`practice_test_explanations` PK `(practice_test_id, question_key, locale)`，`question_key` 跟着**切题顺序**走（重排后旧讲解不会被错配到新题上）。**零枚举变更**（已核实：复用 3-18 建表时就有的 `messages.type='practice_test'`，两张新表的 `status` CHECK 是新建而非改写）。见 **ADR-027** | P0-3-23、**ADR-027** |
 | 2026-09-18 | **§3.2 `courses` 新增 `syllabus_file_id` / `syllabus_seen_modified_at` 两列**（P0-3-20，迁移 `20260923000000_syllabus_drift.sql`）—— 大纲漂移检测的**差量锚点**。`syllabus_file_id` 是**指针**（「这门课认哪份文件」），`ON DELETE SET NULL` 是**刻意的非 CASCADE 例外**（§6 已注明理由：它不拥有那份文件）；`syllabus_seen_modified_at` 存的是**文件版本**（逐字来自 `course_files.modified_at`）**不是核对时刻** —— 存成 `now()` 会让每轮同步都报"大纲变了"（纯噪音），而真变更反而分辨不出来。**只加两列、不动任何枚举、无需补 CHECK**（已核实 `exam_dates.source` 含 `'canvas'`、`grade_components.source` 已由 `20260918000000` 补平、`messages.type` 含 `'syllabus_drift'`）。§6 表关系简图补两条关系线 + 上述例外说明 | P0-3-20、**ADR-026**、P0-3-19 |
 | 2026-09-23 | **新增 §3.19 `course_links` 表（外部课程网站链接监控）**（P0-5-3，迁移 `20260925000000_course_links.sql`，ADR-026）：用户贴的外部课程站点 URL + 上一次抓取的分段指纹快照（原文绝不落库，只存 `{label, hash}` 指纹）；`last_status` 可见状态（`pending`/`ok`/`unreachable`/`blocked`/`unsupported`）；每日 Cron 重抓比对、有变化进消息栏（幂等：变化即推进指纹）。`messages.type` CHECK 同步扩入 `'link_change'`（枚举四处同改第 3 处，其余为 types/message.ts、`registry.ts`、`regress-messages.ts`） | P0-5-3、**ADR-026** |
+| 2026-10-10 | **§3.16 `file_summaries` 增 `prompt_version` / `prefs_key` / `coverage` 三列 + 新增 §3.16b `summary_preferences` 表**（P1-1，迁移 `20261010000000_summary_v2.sql`，ADR-028）：一键总结 v2。`prompt_version` 默认值 `'v1'` 正好把存量行判为旧版（v1 载荷是 `{overview,points,formulas}`，拿它渲染 v2 界面会变成"一份什么都没有的总结"，比报错更坏）；`prefs_key` 让"改偏好即重算"；`coverage` 把"读了多少、放弃了什么"落成可核查的事实。**零枚举变更**（新表 `detail` 的 CHECK 是新建，不是改写既有枚举） | P1-1、**ADR-028** |

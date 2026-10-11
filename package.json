@@ -17,6 +17,7 @@
     "regress:announcements": "npx -y tsx scripts/regress-announcements.ts",
     "regress:url-ingest": "npx -y tsx scripts/regress-url-ingest.ts",
     "regress:course-files": "npx -y tsx scripts/regress-course-files.ts",
+    "regress:summary-v2": "npx -y tsx scripts/regress-summary-v2.ts",
     "probe:course-files": "npx -y tsx scripts/probe-course-files.ts",
     "probe:file-summary": "npx -y tsx scripts/probe-file-summary.ts",
     "probe:course-parse": "npx -y tsx scripts/probe-course-parse.ts",
