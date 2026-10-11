@@ -15,9 +15,15 @@
  * - `permanent: true` = 模型稳定地给不出符合 schema 的结果 → 调用方落 `failed` 行；
  * - `permanent: false` = 429 / 超时 / 5xx → **不落行**，下次点开自然重试。
  *
- * ### 🔴 部分失败**不**静默降级为"少一块的总结"
- * 某个块暂时读不出来时，整次中止 —— 少了一块的合并总结会被读成"这些就是全部"
- * （3-31 复习总结踩过同一条）。用户看得到"这次没读到、请重试"。
+ * ### 🔴 某一块失败怎么办：暂时性 → 整次中止；确定性 → 保留其余块，**把缺口写进覆盖**
+ * - **暂时性**（429 / 超时 / 5xx）：整次中止、不落缓存。重试代价小且大概率成功，
+ *   不该把一个"缺一段"的结果固化下来（3-31 复习总结踩过同一条）。
+ * - **确定性**（这一块稳定 schema_mismatch / refused / 读出空）：再试也大概率一样，
+ *   所以保留其余块的摘要继续合并 —— 但必须同时做三件事，缺一件就是在撒谎：
+ *   ① 失败块的定位标签**不进**合并与校验的白名单（否则模型会引用一个我们自己都没读到的位置）；
+ *   ② 失败块的 token 从 `coveredTokens` 里扣掉（否则百分比偏高）；
+ *   ③ 失败块的区间标签进 `missingLabels`，界面与模型都**点名**缺的是哪一段
+ *      （"后面还有 1 段未纳入"在缺口位于中间时是假的）。
  */
 
 import { runStructured } from '@/lib/llm/run'
@@ -32,6 +38,7 @@ import {
   buildSummaryMessages,
   chunkDigestSchema,
   coverageLineForModel,
+  narrowCoverage,
   summarySchema,
   toCoverage,
   validateChunkDigest,
@@ -94,9 +101,17 @@ export type SynthesizeResult =
 export async function synthesizeSummary(input: SynthesizeInput): Promise<SynthesizeResult> {
   const prefs = input.prefs
   const record = input.record ?? true
-  const coverage = toCoverage(input.plan)
+  // `let`：长文路径某一块失败时会按"成功块"整体替换（不是改几个字段 —— 那容易漏改）。
+  let coverage = toCoverage(input.plan)
   const allLocators = plannedLocators(input.plan)
   const notes: string[] = []
+  /**
+   * 模型引用时的白名单（也是 `validateSummaryOutput` 的过滤依据）。
+   *
+   * 默认是"计划里的全部定位"；长文路径若某块失败，会被收窄成**成功块**的定位 ——
+   * 见文件头第 ① 条。
+   */
+  let allowedLocators = allLocators
 
   let result: Awaited<ReturnType<typeof runStructured<unknown>>>
   let dropped = 0
@@ -161,6 +176,9 @@ export async function synthesizeSummary(input: SynthesizeInput): Promise<Synthes
     )
 
     const digests: Array<{ label: string; locators: string[]; digest: ChunkDigest }> = []
+    /** 只有**成功**的块才计入覆盖（文件头第 ②③ 条）。 */
+    const succeeded: Array<{ locators: string[]; tokens: number }> = []
+    const failedLabels: string[] = []
 
     for (let i = 0; i < chunkResults.length; i += 1) {
       const chunk = input.plan.chunks[i]
@@ -177,16 +195,19 @@ export async function synthesizeSummary(input: SynthesizeInput): Promise<Synthes
           }
         }
         notes.push(`「${chunk.label}」这次没总结成功：${chunkResult.error.message}`)
+        failedLabels.push(chunk.label)
         continue
       }
 
       const parsed = validateChunkDigest(chunkResult.data)
       if (!parsed.ok) {
         notes.push(`「${chunk.label}」这次没总结成功：模型没读出内容`)
+        failedLabels.push(chunk.label)
         continue
       }
       if (parsed.dropped > 0) dropped += parsed.dropped
       digests.push({ label: chunk.label, locators: chunk.locators, digest: parsed.digest })
+      succeeded.push({ locators: chunk.locators, tokens: chunk.tokens })
     }
 
     if (digests.length === 0) {
@@ -198,8 +219,12 @@ export async function synthesizeSummary(input: SynthesizeInput): Promise<Synthes
       }
     }
 
-    // 🔴 没读到的段要算进"未纳入"，否则界面会声称全文已覆盖。
-    coverage.droppedBlocks += input.plan.chunks.length - digests.length
+    // ---------- 覆盖事实按**成功块**重算 ----------
+    // 🔴 `narrowCoverage` 一次做完三件事（白名单 / token / 缺口点名），
+    // 缺一件就会报得比实际乐观 —— 见 `prompt.ts` 里的说明与文件头 ①②③。
+    coverage = narrowCoverage(coverage, { succeededChunks: succeeded, failedLabels })
+    // 失败块的定位一个都不许出现在最终总结里。
+    allowedLocators = coverage.locators
 
     // ---------- reduce：合并成最终总结 ----------
     result = await runStructured<unknown>({
@@ -215,7 +240,7 @@ export async function synthesizeSummary(input: SynthesizeInput): Promise<Synthes
         digests,
         prefs,
         locatorKind: coverage.locatorKind,
-        allLocators,
+        allLocators: coverage.locators,
         coverageLine: coverageLineForModel(coverage),
       }),
       temperature: 0,
@@ -232,7 +257,7 @@ export async function synthesizeSummary(input: SynthesizeInput): Promise<Synthes
     }
   }
 
-  const validated = validateSummaryOutput(result.data, allLocators, prefs)
+  const validated = validateSummaryOutput(result.data, allowedLocators, prefs)
   if (!validated.ok) {
     return {
       ok: false,

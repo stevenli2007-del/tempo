@@ -233,7 +233,16 @@ async function main(): Promise<void> {
     if (synthesized.notes.length > 0) {
       for (const note of synthesized.notes) console.log(`   ⚠️ ${note}`)
     }
-    console.log(`   引用白名单共 ${plannedLocators(plan).length} 个定位标签`)
+    // 🔴 白名单取**收窄后**的那份：某一块没成功时，它那几个位置不在里面，
+    // 报"计划里的 N 个"会让探针自己看起来比实际宽松。
+    const whitelist = synthesized.coverage.locators
+    const plannedCount = plannedLocators(plan).length
+    console.log(
+      `   引用白名单共 ${whitelist.length} 个定位标签` +
+        (whitelist.length < plannedCount
+          ? `（比计划少 ${plannedCount - whitelist.length} 个 —— 没成功的块的位置不在里面）`
+          : ''),
+    )
     console.log('')
   }
 

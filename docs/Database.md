@@ -484,7 +484,7 @@ CREATE UNIQUE INDEX course_files_course_file_unique
 | `status` | text | `ok` / `failed`（有 CHECK，因为它是**代码分支**）。`failed` 行保留的意义 = **别再重试** |
 | `summary` | jsonb | v2 载荷（见上）。**只含模型输出，绝不含原文** |
 | `source_chars` | integer | 抽取到多少字符（进模型之前的原始量） |
-| `source_truncated` | boolean | 是否有内容没被纳入（`coverage.droppedBlocks > 0`）—— 为真时界面**必须**说清覆盖到哪 |
+| `source_truncated` | boolean | 是否有内容没被纳入（`coverage.missingLabels` 非空 / `droppedBlocks > 0`）—— 为真时界面**必须**说清覆盖到哪、缺了哪一段 |
 | `page_count` | integer (nullable) | PDF 页数；docx / pptx 为 null（**不是 0**） |
 | `extract_method` | text (nullable) | 用了哪个抽取器（`pdf_text` / `docx` / `pptx`） |
 | `source_modified_at` | timestamptz (nullable) | 生成时该文件在 Canvas 的 `modified_at`；与当前值不同 = 老师换过文件 = **重算** |
@@ -492,7 +492,7 @@ CREATE UNIQUE INDEX course_files_course_file_unique
 | `error_message` | text (nullable) | 失败原因（精简、**不含课件内容**） |
 | `prompt_version` | text (**P1-1**) | 生成时的 prompt 版本（`v1` / `v2`）。**缓存失效判据之一**：与代码常量不同 = 重算 |
 | `prefs_key` | text (**P1-1**) | 生成时的偏好键（`detail|emoji|focus`）。**缓存失效判据之一**：用户改偏好即重算 |
-| `coverage` | jsonb (**P1-1**, nullable) | 覆盖事实 `{ mode, chunkCount, coveredTokens, totalTokens, droppedBlocks, firstLocator, lastLocator, locatorKind }`。**只含定位标签与计数，不含原文** |
+| `coverage` | jsonb (**P1-1**, nullable) | 覆盖事实 `{ mode, chunkCount, coveredTokens, totalTokens, droppedBlocks, missingLabels[], locators[], firstLocator, lastLocator, locatorKind }`。**只含定位标签与计数，不含原文**。🔴 `missingLabels` 是**缺口点名**（不是"后面还有 N 段"）—— 某一块没总结成功时缺口在中间，光有数量会撒谎；`locators` 是**成功块**的定位白名单（失败块的位置不在里面） |
 | `created_at` / `updated_at` | timestamptz | |
 
 **主键**：`PRIMARY KEY (course_file_id, locale)` —— 并发点开或流式渲染重入时靠它收敛，

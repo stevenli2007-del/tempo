@@ -232,6 +232,10 @@ function readCoverage(raw: unknown): SummaryCoverage | null {
     coveredTokens: typeof record.coveredTokens === 'number' ? record.coveredTokens : 0,
     totalTokens: typeof record.totalTokens === 'number' ? record.totalTokens : 0,
     droppedBlocks: typeof record.droppedBlocks === 'number' ? record.droppedBlocks : 0,
+    // 缺这两个字段 = 老行（或手改过的行）：宁可不点名缺口，也不凭 `droppedBlocks`
+    // 现编一句"后面还有 N 段" —— 缺口可能在中间，编出来就是假的。
+    missingLabels: readStringList(record.missingLabels),
+    locators: readStringList(record.locators),
     firstLocator: typeof record.firstLocator === 'string' ? record.firstLocator : null,
     lastLocator: typeof record.lastLocator === 'string' ? record.lastLocator : null,
     locatorKind:

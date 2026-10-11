@@ -195,12 +195,20 @@ const MATERIAL_GUIDANCE_BLOCK = [
   ...MATERIAL_TYPES.map((type) => `- ${type}：${MATERIAL_GUIDANCE[type]}`),
 ].join('\n')
 
-/** 拼 system 指令。`role` 决定最后那段"你要产出什么"。 */
-function buildSystemPrompt(
+/**
+ * 拼 system 指令。`role` 决定最后那段"你要产出什么"。
+ *
+ * 🔴 **导出**给「本次用的指令」面板用 —— 展示与发送必须是**同一个函数**，
+ * 否则用户核对的那份会与真正发出的那份悄悄分叉（而分叉在测试里全绿）。
+ */
+export function buildSystemPromptText(
   role: 'final' | 'chunk',
-  params: { prefs: SummaryPreferences; materialGuidance: string; locatorNote: string },
+  params: { prefs: SummaryPreferences; locatorKind: LocatorKind; locators: readonly string[] },
 ): string {
-  const { prefs, materialGuidance, locatorNote } = params
+  const { prefs } = params
+  // `final` 要把"各类材料怎么组织"整份给出去（模型要先判断类型）；map 阶段不需要。
+  const materialGuidance = role === 'final' ? MATERIAL_GUIDANCE_BLOCK : ''
+  const locatorNote = locatorInstruction(params.locatorKind, params.locators)
   const limits = DETAIL_LIMITS[prefs.detail]
 
   const head =
@@ -306,11 +314,10 @@ export function buildSummaryMessages(params: {
   locatorKind: LocatorKind
   coverageLine: string
 }): LLMMessage[] {
-  const system = buildSystemPrompt('final', {
+  const system = buildSystemPromptText('final', {
     prefs: params.prefs,
-    materialGuidance: MATERIAL_GUIDANCE_BLOCK,
-    // 最终版要把"各类材料怎么组织"整份给出去（模型要先判断类型）。
-    locatorNote: locatorInstruction(params.locatorKind, params.locators),
+    locatorKind: params.locatorKind,
+    locators: params.locators,
   })
 
   const user = [
@@ -342,10 +349,11 @@ export function buildChunkMessages(params: {
   locators: readonly string[]
   locatorKind: LocatorKind
 }): LLMMessage[] {
-  const system = buildSystemPrompt('chunk', {
+  const system = buildSystemPromptText('chunk', {
     prefs: params.prefs,
-    materialGuidance: '',
-    locatorNote: locatorInstruction(params.locatorKind, params.locators),
+    locatorKind: params.locatorKind,
+    // 每一块只收到**自己那一段**的标签 —— 它不该引用别块的位置。
+    locators: params.locators,
   })
 
   const user = [
@@ -374,10 +382,11 @@ export function buildMergeMessages(params: {
   allLocators: readonly string[]
   coverageLine: string
 }): LLMMessage[] {
-  const system = buildSystemPrompt('final', {
+  const system = buildSystemPromptText('final', {
     prefs: params.prefs,
-    materialGuidance: MATERIAL_GUIDANCE_BLOCK,
-    locatorNote: locatorInstruction(params.locatorKind, params.allLocators),
+    locatorKind: params.locatorKind,
+    // 🔴 合并阶段只给**成功块**的定位（`synthesize.ts` 传进来的已经是过滤后的）。
+    locators: params.allLocators,
   })
 
   const body = params.digests
@@ -712,11 +721,32 @@ function emptyDigest(): ChunkDigest {
 
 export type SummaryCoverage = {
   mode: 'single' | 'chunked'
+  /**
+   * 真正**进了模型并合进最终总结**的块数。
+   *
+   * 🔴 不是"计划了几块"：某一块这次没总结成功时它不计入 ——
+   * 否则界面会说"分 4 段读入"，而实际只有 3 段的内容在里面。
+   */
   chunkCount: number
   coveredTokens: number
   totalTokens: number
-  /** 因撞上块数上限而没纳入的块数。 */
+  /** 因撞上块数上限而没纳入的块数。>0 = 覆盖不全。 */
   droppedBlocks: number
+  /**
+   * 没纳入的**区间标签**（撞块数上限的尾部 + 本次没总结成功的块）。
+   *
+   * 为什么不只是"数量"：缺口可能出现在**中间**（第 2 块失败、第 3 块成功），
+   * 那时"后面还有 1 段未纳入"是错的，而"第 13–24 页未纳入"才是对的。
+   * 覆盖了哪一段却不说清缺了哪一段 = 用户会把断的读成连续的。
+   */
+  missingLabels: string[]
+  /**
+   * 这次**真正**给了模型的定位标签（模型引用时的白名单）。
+   *
+   * 合并阶段与校验层都用它；失败的块的标签**不在**里面 ——
+   * 否则模型会引用一个"我们自己都没读到"的位置，而用户看不出来。
+   */
+  locators: string[]
   firstLocator: string | null
   lastLocator: string | null
   locatorKind: LocatorKind
@@ -724,15 +754,67 @@ export type SummaryCoverage = {
 
 /** 从分块计划导出覆盖事实（落 `file_summaries.coverage` 的就是这个形状）。 */
 export function toCoverage(plan: ChunkPlan): SummaryCoverage {
+  const locators: string[] = []
+  for (const chunk of plan.chunks) {
+    for (const locator of chunk.locators) {
+      if (!locators.includes(locator)) locators.push(locator)
+    }
+  }
+
   return {
     mode: plan.mode,
     chunkCount: plan.chunks.length,
     coveredTokens: plan.coveredTokens,
     totalTokens: plan.totalTokens,
     droppedBlocks: plan.droppedBlocks,
+    missingLabels: [...plan.droppedLabels],
+    locators,
     firstLocator: plan.firstLocator,
     lastLocator: plan.lastLocator,
     locatorKind: plan.locatorKind,
+  }
+}
+
+/**
+ * 按"**真正成功的块**"收窄覆盖事实（长文路径某一块失败时调用）。
+ *
+ * 三件事一起做，缺一件就会报得比实际乐观：
+ * ① 白名单收窄成成功块的定位（模型与校验层都不许引用失败块的位置）；
+ * ② `coveredTokens` 只算成功块（否则百分比偏高）；
+ * ③ 失败块的区间标签进 `missingLabels`（光有数量说不清缺口在中间还是尾部）。
+ *
+ * 放在**纯判定层**而不是编排里：这是"覆盖事实该怎么算"的判据，
+ * 回归脚本要能不打模型就断言它（同 `validateSummaryOutput` 的纪律）。
+ */
+export function narrowCoverage(
+  coverage: SummaryCoverage,
+  params: {
+    /** 成功出摘要的块（按原顺序）。 */
+    succeededChunks: readonly { locators: readonly string[]; tokens: number }[]
+    /** 没成功 / 读出空的块的区间标签。 */
+    failedLabels: readonly string[]
+  },
+): SummaryCoverage {
+  const { succeededChunks, failedLabels } = params
+
+  const locators: string[] = []
+  for (const chunk of succeededChunks) {
+    for (const locator of chunk.locators) {
+      if (!locators.includes(locator)) locators.push(locator)
+    }
+  }
+
+  const missing = [...failedLabels, ...coverage.missingLabels].filter((label) => label !== '')
+
+  return {
+    ...coverage,
+    chunkCount: succeededChunks.length,
+    coveredTokens: succeededChunks.reduce((sum, chunk) => sum + chunk.tokens, 0),
+    droppedBlocks: coverage.droppedBlocks + failedLabels.length,
+    missingLabels: missing,
+    locators,
+    firstLocator: locators.length > 0 ? locators[0] : null,
+    lastLocator: locators.length > 0 ? locators[locators.length - 1] : null,
   }
 }
 
@@ -747,7 +829,9 @@ export function describeCoverage(coverage: SummaryCoverage): string {
     return '这份材料没有抽出任何文字，无法总结。'
   }
 
-  const full = coverage.droppedBlocks === 0 && coverage.coveredTokens >= coverage.totalTokens
+  const missing = coverage.missingLabels
+  const full =
+    missing.length === 0 && coverage.droppedBlocks === 0 && coverage.coveredTokens >= coverage.totalTokens
   const range =
     coverage.firstLocator !== null && coverage.lastLocator !== null && coverage.firstLocator !== coverage.lastLocator
       ? `${coverage.firstLocator} – ${coverage.lastLocator}`
@@ -763,7 +847,9 @@ export function describeCoverage(coverage: SummaryCoverage): string {
 
   const parts: string[] = []
   parts.push(range === '' ? '本次只覆盖了一部分' : `本次覆盖到 ${range}`)
-  if (coverage.droppedBlocks > 0) parts.push(`后面还有 ${coverage.droppedBlocks} 段未纳入`)
+  // 🔴 缺口点名：只说"还有 N 段未纳入"在缺口位于中间时是假的。
+  if (missing.length > 0) parts.push(`未纳入：${missing.join('、')}`)
+  else if (coverage.droppedBlocks > 0) parts.push(`后面还有 ${coverage.droppedBlocks} 段未纳入`)
   if (coverage.totalTokens > 0) {
     const percent = Math.round((coverage.coveredTokens / coverage.totalTokens) * 100)
     parts.push(`约占全文的 ${percent}%`)
@@ -783,7 +869,9 @@ export function coverageLineForModel(coverage: SummaryCoverage): string {
 
   // 完整覆盖时**不**加这句警告：加了反而会让模型以为自己看的是残本，
   // 于是在总结里写一堆"可能还有未覆盖内容"的免责话术。
-  const complete = coverage.droppedBlocks === 0 && coverage.coveredTokens >= coverage.totalTokens
+  const missing = coverage.missingLabels
+  const complete =
+    missing.length === 0 && coverage.droppedBlocks === 0 && coverage.coveredTokens >= coverage.totalTokens
   if (complete) return ''
 
   const range =
@@ -791,9 +879,18 @@ export function coverageLineForModel(coverage: SummaryCoverage): string {
       ? `${coverage.firstLocator} – ${coverage.lastLocator}`
       : (coverage.firstLocator ?? '')
 
+  // 🔴 缺口点名（不是"后面还有 N 段"）：让模型知道**具体哪一段**没给它，
+  // 它才不会在总结里写"第 13–24 页讲了…"。
+  const missingText =
+    missing.length > 0
+      ? `未纳入：${missing.join('、')}`
+      : coverage.droppedBlocks > 0
+        ? `后面还有 ${coverage.droppedBlocks} 段没给你`
+        : '还有一部分没给你'
+
   return (
-    `\n\n⚠️ 这份材料太长，本次给你的只是其中一部分（${range}，` +
-    `后面还有 ${coverage.droppedBlocks} 段没给你）—— **不要声称覆盖了全部内容**，也不要数总页数/总章节数。`
+    `\n\n⚠️ 这份材料太长，本次给你的只是其中一部分（${range}；${missingText}）—— ` +
+    '**不要声称覆盖了全部内容**，也不要数总页数/总章节数，更不要写未纳入部分的内容。'
   )
 }
 
@@ -801,10 +898,31 @@ export function coverageLineForModel(coverage: SummaryCoverage): string {
 // 「本次用的指令」可见性
 // ---------------------------------------------------------------
 
+export type InstructionStage = {
+  key: 'single' | 'map' | 'reduce'
+  label: string
+  /**
+   * 这一阶段真正发出的 **system 指令全文**。
+   *
+   * 与发送同源：由 `buildSystemPromptText()` 生成 —— 就是 `buildSummaryMessages` /
+   * `buildChunkMessages` / `buildMergeMessages` 里用的那个函数。
+   * 另写一份"大概是这样"的摘要，用户核对的那份就会与真正发出的那份悄悄分叉，
+   * 而这种分叉在 tsc / eslint / build 里全绿。
+   */
+  system: string
+  /** 这一阶段要求模型输出的结构（schema 原文 JSON，缩进 2）。 */
+  schema: string
+  /** user message 里**除材料正文之外**都有什么（正文按 ADR-026 不展示）。 */
+  userNote: string
+}
+
 export type EffectiveInstructions = {
   version: string
-  /** 逐条硬性规则 —— 与真正发给模型的是**同一份**（同源，不是另写一份摘要）。 */
-  hardRules: string[]
+  /**
+   * 这一次生成用到的**每一个**阶段的指令 —— 长文是「逐段摘要 + 合并」两段，
+   * 短材料只有一段。缺了 map 那段就等于漏掉了长文真正被约束的地方。
+   */
+  stages: InstructionStage[]
   preferences: SummaryPreferences
   coverage: string
   /**
@@ -818,8 +936,9 @@ export type EffectiveInstructions = {
 }
 
 /**
- * 给用户看的"这次到底让模型做了什么"。
+ * 给用户看的"这次到底让模型做了什么" —— **全量**，不是节选。
  *
+ * 三段都在：system 指令全文、输出 schema、以及 user message 里除正文外的骨架。
  * 刻意**不**把材料正文拼进来（见 `EffectiveInstructions.note`）：
  * 一是 ADR-026 的红线，二是把几万字贴进页面对用户也没用 ——
  * 他要核对的是"指令与偏好对不对"，材料本身点「原文 ↗」就能看。
@@ -828,12 +947,56 @@ export function describeEffectiveInstructions(params: {
   prefs: SummaryPreferences
   coverage: SummaryCoverage
 }): EffectiveInstructions {
+  const { prefs, coverage } = params
+  const locators = coverage.locators
+  const finalSystem = buildSystemPromptText('final', {
+    prefs,
+    locatorKind: coverage.locatorKind,
+    locators,
+  })
+
+  const stages: InstructionStage[] =
+    coverage.mode === 'chunked'
+      ? [
+          {
+            key: 'map',
+            label: '第 1 步 · 逐段摘要（每段一次）',
+            system: buildSystemPromptText('chunk', {
+              prefs,
+              locatorKind: coverage.locatorKind,
+              locators,
+            }),
+            schema: JSON.stringify(chunkDigestSchema(), null, 2),
+            userNote:
+              '课程 / 文件 / 位置 ·「这是第 N/M 部分」· 该段的文字内容 · 该段自己的定位标签' +
+              '（每段只收到它自己那几个，不是整份的）',
+          },
+          {
+            key: 'reduce',
+            label: '第 2 步 · 合并成最终总结',
+            system: finalSystem,
+            schema: JSON.stringify(summarySchema(), null, 2),
+            userNote:
+              '课程 / 文件 / 位置 · 各段的摘要（不是原文）· 覆盖说明（缺哪一段也写在里面）·' +
+              '「请把这些摘要重新组织成一份完整总结」',
+          },
+        ]
+      : [
+          {
+            key: 'single',
+            label: '一次生成（材料一次读完）',
+            system: finalSystem,
+            schema: JSON.stringify(summarySchema(), null, 2),
+            userNote: '课程 / 文件 / 位置 · 材料的文字内容 · 覆盖说明',
+          },
+        ]
+
   return {
     version: SUMMARY_PROMPT_VERSION,
-    hardRules: [...HARD_RULES],
-    preferences: params.prefs,
-    coverage: describeCoverage(params.coverage),
-    note: '材料正文不在这里展示：它只在这次请求的内存里存在过，不落库、不落盘、不进日志（ADR-026）。要看原文请点右上角的「原文 ↗」。',
+    stages,
+    preferences: prefs,
+    coverage: describeCoverage(coverage),
+    note: '上面是本次真正发给模型的 system 指令全文与输出 schema；user message 里另有课程/文件/位置与材料正文 —— 正文不展示，它只在这次请求的内存里存在过（ADR-026）。要看原文请点右上角的「原文 ↗」。',
   }
 }
 

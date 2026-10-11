@@ -55,7 +55,7 @@ alter table public.file_summaries
   add column if not exists coverage jsonb;
 
 comment on column public.file_summaries.coverage is
-  '覆盖事实 { mode, chunkCount, coveredTokens, totalTokens, droppedBlocks, firstLocator, lastLocator, locatorKind }。供界面如实说明"读了多少"；只含定位标签与计数，不含材料原文。';
+  '覆盖事实 { mode, chunkCount, coveredTokens, totalTokens, droppedBlocks, missingLabels[], locators[], firstLocator, lastLocator, locatorKind }。供界面如实说明"读了多少、缺了哪一段"；只含定位标签与计数，不含材料原文。🔴 missingLabels 是缺口点名（某一块失败时缺口可能在中间，只报数量会撒谎）；locators 是成功块的定位白名单，失败块的位置不在里面。';
 
 -- ---------------------------------------------------------------------------
 -- 二、新表 `summary_preferences`（用户级总结偏好）

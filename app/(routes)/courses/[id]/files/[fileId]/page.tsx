@@ -202,7 +202,7 @@ function PreferencesForm({
 
       {failed && (
         <p role="alert" className="mt-3 text-xs text-destructive">
-          保存失败，请再试一次。若一直失败，多半是迁移还没跑（`20261011000000_summary_v2.sql`）。
+          保存失败，请再试一次。若一直失败，多半是迁移还没跑（`supabase/migrations/20261010000000_summary_v2.sql`）。
         </p>
       )}
 

@@ -59,6 +59,14 @@ export type ChunkPlan = {
   coveredTokens: number
   /** 因撞上 `MAX_CHUNKS` 被放弃的**块**数。>0 = 覆盖不全。 */
   droppedBlocks: number
+  /**
+   * 被放弃的块**各自**的区间标签（与 `droppedBlocks` 同源，只是颗粒更细）。
+   *
+   * 只有"数量"的话，界面与模型只能说"后面还有 12 段没纳入" —— 一旦缺口出现在
+   * **中间**（某一块这次没总结成功），光有数量就说不清缺的是哪一段，
+   * 而"缺一段却看起来连续"正是最容易被读成全文的那种谎。
+   */
+  droppedLabels: string[]
   firstLocator: string | null
   lastLocator: string | null
 }
@@ -116,6 +124,7 @@ export function planSummaryChunks(
       totalTokens: 0,
       coveredTokens: 0,
       droppedBlocks: 0,
+      droppedLabels: [],
       firstLocator: null,
       lastLocator: null,
     }
@@ -165,7 +174,9 @@ export function planSummaryChunks(
   // 撞上限：留前 MAX_CHUNKS 块，剩下的如实记为"未纳入"。
   // 🔴 不做均匀抽样 —— 抽样看起来覆盖了全文，实际每一处都是断的，那才是真撒谎。
   const kept = raw.slice(0, MAX_CHUNKS)
-  const droppedBlocks = raw.length - kept.length
+  const dropped = raw.slice(MAX_CHUNKS)
+  const droppedBlocks = dropped.length
+  const droppedLabels = dropped.map((entry) => rangeLabel(entry.locators)).filter((label) => label !== '')
 
   const chunks: SummaryChunk[] = kept.map((entry, index) => ({
     index,
@@ -184,6 +195,7 @@ export function planSummaryChunks(
     totalTokens,
     coveredTokens: chunks.reduce((sum, chunk) => sum + chunk.tokens, 0),
     droppedBlocks,
+    droppedLabels,
     firstLocator: allLocators.length > 0 ? allLocators[0] : null,
     lastLocator: allLocators.length > 0 ? allLocators[allLocators.length - 1] : null,
   }

@@ -63,7 +63,9 @@ export function FileSummary({
   const { cached, notes } = outcome
 
   const truncated =
-    coverage === null ? outcome.summary.sourceTruncated : coverage.droppedBlocks > 0
+    coverage === null
+      ? outcome.summary.sourceTruncated
+      : coverage.missingLabels.length > 0 || coverage.droppedBlocks > 0
 
   return (
     <Card>
@@ -273,8 +275,8 @@ function Table({ section }: { section: SummarySection }) {
 /**
  * 「本次用的指令」—— 用户要的"能看到发给 AI 的是什么"。
  *
- * 🔴 展示的是**与发送同源**的硬性规则（`describeEffectiveInstructions` 取的
- * 是 prompt 里同一份常量），不是另写一句"我们大概让它做了什么"。
+ * 🔴 展示的是**全量**：每个阶段的 system 指令全文 + 输出 schema + user message 的骨架。
+ * 与发送同源（都是 `buildSystemPromptText()` 出来的），不是另写一句"我们大概让它做了什么"。
  * 材料正文不在这里（ADR-026：原文不落库、不进日志，生成结束后已不存在）。
  */
 function Instructions({
@@ -292,23 +294,38 @@ function Instructions({
   return (
     <details className="mt-5 border-t border-border pt-3">
       <summary className="cursor-pointer text-xs text-ink-faint hover:text-foreground">
-        本次用的指令（{info.version}）
+        本次用的完整指令（{info.version}
+        {info.stages.length > 1 ? ` · ${info.stages.length} 个阶段` : ''}）
       </summary>
 
-      <ol className="mt-2 space-y-1">
-        {info.hardRules.map((rule, index) => (
-          <li key={index} className="text-xs leading-relaxed text-ink-muted">
-            {rule}
-          </li>
-        ))}
-      </ol>
-
-      <p className="mt-3 text-xs text-ink-faint">
+      <p className="mt-2 text-xs text-ink-faint">
         补充偏好：详略 {info.preferences.detail} · emoji {info.preferences.emoji ? '开' : '关'}
         {info.preferences.focus === '' ? '' : ` · 额外侧重：${info.preferences.focus}`}
       </p>
       <p className="mt-1 text-xs text-ink-faint">覆盖：{info.coverage}</p>
-      <p className="mt-2 text-xs text-ink-faint">{info.note}</p>
+
+      {info.stages.map((stage) => (
+        <div key={stage.key} className="mt-4">
+          <h3 className="text-xs font-medium text-ink-muted">{stage.label}</h3>
+
+          <pre className="mt-1.5 max-h-96 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/40 p-3 text-[11px] leading-relaxed text-ink-muted">
+            {stage.system}
+          </pre>
+
+          <details className="mt-2">
+            <summary className="cursor-pointer text-xs text-ink-faint hover:text-foreground">
+              这一阶段要求的输出结构（schema）
+            </summary>
+            <pre className="mt-1.5 max-h-80 overflow-auto rounded-md border border-border bg-muted/40 p-3 text-[11px] leading-relaxed text-ink-muted">
+              {stage.schema}
+            </pre>
+          </details>
+
+          <p className="mt-1.5 text-xs text-ink-faint">user message 另有：{stage.userNote}</p>
+        </div>
+      ))}
+
+      <p className="mt-3 text-xs text-ink-faint">{info.note}</p>
     </details>
   )
 }
@@ -320,6 +337,8 @@ function emptyCoverage(): SummaryCoverage {
     coveredTokens: 0,
     totalTokens: 0,
     droppedBlocks: 0,
+    missingLabels: [],
+    locators: [],
     firstLocator: null,
     lastLocator: null,
     locatorKind: null,

@@ -442,18 +442,23 @@ console.log("buildSummaryMessages / coverageLineForModel / validateSummaryOutput
   check("user 带上文件夹位置", userText.includes("Unit 1"))
   check("完整覆盖时不加覆盖警告", !userText.includes("不要声称覆盖了全部内容"))
 
+  const partialLine = coverageLineForModel({
+    mode: "chunked",
+    chunkCount: 2,
+    coveredTokens: 100,
+    totalTokens: 300,
+    droppedBlocks: 3,
+    missingLabels: ["第 49 页 – 第 60 页"],
+    locators: ["第 1 页", "第 48 页"],
+    firstLocator: "第 1 页",
+    lastLocator: "第 48 页",
+    locatorKind: "page",
+  })
+  check("🔴 不完整覆盖时 user 里必须带覆盖警告", partialLine.includes("不要声称覆盖了全部内容"))
   check(
-    "🔴 不完整覆盖时 user 里必须带覆盖警告",
-    coverageLineForModel({
-      mode: "chunked",
-      chunkCount: 2,
-      coveredTokens: 100,
-      totalTokens: 300,
-      droppedBlocks: 3,
-      firstLocator: "第 1 页",
-      lastLocator: "第 48 页",
-      locatorKind: "page",
-    }).includes("不要声称覆盖了全部内容"),
+    "🔴 覆盖警告**点名**缺了哪一段（不是'后面还有 N 段'）",
+    partialLine.includes("第 49 页 – 第 60 页"),
+    partialLine,
   )
 
   const good = validateSummaryOutput(

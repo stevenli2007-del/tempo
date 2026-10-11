@@ -30,7 +30,14 @@ import {
   normalizePreferences,
   preferencesKey,
 } from "@/lib/course-files/summary/preferences"
-import { describeCoverage, toCoverage, validateChunkDigest } from "@/lib/course-files/summary/prompt"
+import {
+  coverageLineForModel,
+  describeCoverage,
+  narrowCoverage,
+  toCoverage,
+  validateChunkDigest,
+  validateSummaryOutput,
+} from "@/lib/course-files/summary/prompt"
 import { cutAtTokenBudget, estimateTokens } from "@/lib/course-files/summary/tokens"
 
 let passed = 0
@@ -168,6 +175,89 @@ console.log("describeCoverage（覆盖不全必须说成人话）")
 
   const none = toCoverage(planSummaryChunks([], { locatorKind: null }))
   check("0 块：说'没有抽出任何文字'（不是空字符串）", describeCoverage(none).length > 0)
+}
+
+console.log("")
+console.log("narrowCoverage（某一块失败 → 覆盖必须报得**比实际保守**）")
+{
+  // 造一份 4 块的长材料，让**中间**那块（第 2 块）失败 —— 缺口在中间是最阴的一种：
+  // 只报数量的话会写成"后面还有 1 段未纳入"，而缺的是第 2 段。
+  const plan = planSummaryChunks(blocks(600), { locatorKind: "page" })
+  const base = toCoverage(plan)
+  check("前置：确实是分块路径", plan.mode === "chunked" && plan.chunks.length >= 3)
+
+  const failedChunk = plan.chunks[1]
+  const failedLabels = [failedChunk.label]
+  const succeeded = plan.chunks.filter((_, index) => index !== 1)
+  const narrowed = narrowCoverage(base, { succeededChunks: succeeded, failedLabels })
+
+  check(
+    "🔴 块数只数成功的（不能说'分 4 段读入'而实际只有 3 段）",
+    narrowed.chunkCount === plan.chunks.length - 1,
+    `${narrowed.chunkCount}`,
+  )
+  check(
+    "🔴 失败块的定位标签**不进**白名单（否则模型会引用一个我们没读到的位置）",
+    failedChunk.locators.every((locator) => !narrowed.locators.includes(locator)),
+  )
+  check(
+    "🔴 失败块的 token 从覆盖量里扣掉（否则百分比偏高）",
+    narrowed.coveredTokens < base.coveredTokens,
+    `${narrowed.coveredTokens}/${base.coveredTokens}`,
+  )
+  check(
+    "🔴 失败块算进'未纳入'",
+    narrowed.droppedBlocks === base.droppedBlocks + 1,
+    `${narrowed.droppedBlocks}`,
+  )
+  check(
+    "🔴 缺口**点名**（不是'后面还有 N 段'）",
+    narrowed.missingLabels[0] === failedChunk.label,
+    narrowed.missingLabels.join(),
+  )
+  check(
+    "缺口排在被放弃的尾部之前（它不一定在末尾）",
+    narrowed.missingLabels.length >= 1 && narrowed.missingLabels[0] !== base.missingLabels[0],
+  )
+
+  const text = describeCoverage(narrowed)
+  check("🔴 界面点名缺了哪一段", text.includes(failedChunk.label), text)
+  check("界面同时说清覆盖到哪", text.includes("本次覆盖到"), text)
+  check(
+    "🔴 模型也被告知缺了哪一段（不是笼统的'后面还有 N 段'）",
+    coverageLineForModel(narrowed).includes(failedChunk.label),
+    coverageLineForModel(narrowed),
+  )
+
+  // 校验层是最后一道闸：即便模型硬写了一个不在白名单里的位置，也进不了库。
+  const validated = validateSummaryOutput(
+    {
+      overview: "实验讲义",
+      materialType: "lab",
+      highlights: ["戴护目镜"],
+      sections: [
+        {
+          heading: "步骤",
+          kind: "steps",
+          items: ["先加酸"],
+          table: null,
+          sourceLocators: [succeeded[0].locators[0], failedChunk.locators[0]],
+        },
+      ],
+      keyTerms: [],
+      formulas: [],
+      cautions: [],
+    },
+    narrowed.locators,
+    DEFAULT_SUMMARY_PREFERENCES,
+  )
+  check(
+    "🔴 白名单外的引用被丢弃并计数（失败块的页码进不了总结）",
+    validated.ok &&
+      validated.value.sections[0]?.sourceLocators.join() === succeeded[0].locators[0] &&
+      validated.dropped === 1,
+    validated.ok ? `${validated.value.sections[0]?.sourceLocators.join()} / dropped=${validated.dropped}` : validated.message,
+  )
 }
 
 console.log("")
