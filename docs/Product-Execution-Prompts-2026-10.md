@@ -99,74 +99,74 @@
 
 ## 代码审阅时已确认的入口与现状
 
-| 领域 | 当前入口 | 当前行为 |
-|---|---|---|
-| 外链监控 | `lib/course-links/check.ts`、`lib/course-links/store.ts` | 变化只创建 `link_change` 消息；不解析任务、不写 Task |
-| 用户粘贴课程更新 | `lib/course-update/prompt.ts`、`lib/course-update/parse.ts`、`app/api/v1/tasks/parse/route.ts` | 结构化预览，写入需经确认通道 |
-| URL 导入 | `lib/ingest/url-fetch.ts` | URL 转文本；抓取模块本身不调用 LLM、不落 Task |
-| 单文件总结 | `lib/course-files/summary/prompt.ts`、`generate.ts` | ~~overview + 最多 8 条要点 + 最多 8 条公式/术语；输入上限 24,000 字符，长文只用前缀~~ → **2026-10-10 已升级为 v2**：章节化输出 + 长文分块 map-reduce + 引用定位 + 模板化偏好（详见 [ADR-028](Decisions.md#adr-028) 与下方执行记录） |
-| 考试复习总结 | `lib/review/prompt.ts`、`generate.ts` | 用户勾选多份资料后总结；总文本上限 40,000 字符；不是新题生成器 |
-| 旧自测卷 | `lib/practice-test/prompt.ts`、`generate.ts` | 从已有试卷切原题；答案仅从答案文件提取；禁止 AI 编题 |
+| 领域       | 当前入口                                                                                         | 当前行为                                                                                                                                                                    |
+| -------- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 外链监控     | `lib/course-links/check.ts`、`lib/course-links/store.ts`                                      | 变化只创建 `link_change` 消息；不解析任务、不写 Task                                                                                                                                    |
+| 用户粘贴课程更新 | `lib/course-update/prompt.ts`、`lib/course-update/parse.ts`、`app/api/v1/tasks/parse/route.ts` | 结构化预览，写入需经确认通道                                                                                                                                                          |
+| URL 导入   | `lib/ingest/url-fetch.ts`                                                                    | URL 转文本；抓取模块本身不调用 LLM、不落 Task                                                                                                                                           |
+| 单文件总结    | `lib/course-files/summary/prompt.ts`、`generate.ts`                                           | ~~overview + 最多 8 条要点 + 最多 8 条公式/术语；输入上限 24,000 字符，长文只用前缀~~ → **2026-10-10 已升级为 v2**：章节化输出 + 长文分块 map-reduce + 引用定位 + 模板化偏好（详见 [ADR-028](Decisions.md#adr-028) 与下方执行记录） |
+| 考试复习总结   | `lib/review/prompt.ts`、`generate.ts`                                                         | 用户勾选多份资料后总结；总文本上限 40,000 字符；不是新题生成器                                                                                                                                     |
+| 旧自测卷     | `lib/practice-test/prompt.ts`、`generate.ts`                                                  | 从已有试卷切原题；答案仅从答案文件提取；禁止 AI 编题                                                                                                                                            |
 
 ---
 
 ## Prompt 1 执行记录（Bud · 2026-10-10）
 
-> 只做 Prompt 1。代码已实现并自检，**等 Steven 验收后再动 Prompt 2/3**。
+> 只做 Prompt 1。代码已实现并自检，**等 Steven 验收后再动 Prompt 2/3**。  
 > 决策记录见 [ADR-028](Decisions.md#adr-028)，数据模型见 `Database.md` §3.16 / §3.16b。
 
 ### 一、改动文件
 
-| 文件 | 改动 |
-|---|---|
-| `lib/course-files/summary/tokens.ts` | **新增**。token 估算 + 按 token 预算硬切（不再拿字符数当预算） |
-| `lib/course-files/summary/chunk.ts` | **新增**。按页/幻灯片/文本块装箱分块 + 覆盖事实 + 定位白名单 |
-| `lib/course-files/summary/preferences.ts` | **新增**。偏好定义、白名单校验、`preferencesKey()`（缓存键） |
-| `lib/course-files/summary/preferences-store.ts` | **新增**。偏好读写（会话 client + RLS；读失败回落默认档） |
-| `lib/course-files/summary/synthesize.ts` | **新增**。single / map-reduce 模型编排（探针与线上同一份实现） |
-| `lib/course-files/summary/prompt.ts` | v2：章节化 schema、块摘要 schema、引用白名单、`describeCoverage()`、指令可见性 |
-| `lib/course-files/summary/generate.ts` | 改用带定位抽取 + 分块 + `synthesizeSummary()`；缓存三判据 |
-| `lib/course-files/summary/store.ts` | 加 `prompt_version` / `prefs_key` / `coverage` 读写 |
-| `lib/extract.ts` | 新增 `extractSyllabusBlocks()`（PDF 按页 / pptx 按幻灯片 / docx 按块）。**不改动** `extractSyllabusText()` 的行为 |
-| `components/courses/file-summary.tsx` | 章节化渲染（步骤/表格/警示/术语）+ 覆盖面板 + 「本次用的指令」 |
-| `app/(routes)/courses/[id]/files/[fileId]/page.tsx` | 偏好表单 + 回跳错误提示 + `SummaryBody` 传偏好 |
-| `app/(routes)/courses/[id]/files/[fileId]/actions.ts` | **新增**。保存偏好的 Server Action（白名单 + 站内路径守卫） |
-| `supabase/migrations/20261010000000_summary_v2.sql` | **新增，需 Steven 手跑** |
-| `scripts/regress-summary-v2.ts` | **新增**（45 断言）；`regress-course-files.ts` 的总结断言改写为 v2；`probe-file-summary.ts` 改用同一份分块与编排 |
-| `docs/Database.md`、`docs/Decisions.md` | 新表/新列 + ADR-028 |
+| 文件                                                    | 改动                                                                                             |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `lib/course-files/summary/tokens.ts`                  | **新增**。token 估算 + 按 token 预算硬切（不再拿字符数当预算）                                                      |
+| `lib/course-files/summary/chunk.ts`                   | **新增**。按页/幻灯片/文本块装箱分块 + 覆盖事实 + 定位白名单                                                           |
+| `lib/course-files/summary/preferences.ts`             | **新增**。偏好定义、白名单校验、`preferencesKey()`（缓存键）                                                      |
+| `lib/course-files/summary/preferences-store.ts`       | **新增**。偏好读写（会话 client + RLS；读失败回落默认档）                                                          |
+| `lib/course-files/summary/synthesize.ts`              | **新增**。single / map-reduce 模型编排（探针与线上同一份实现）                                                    |
+| `lib/course-files/summary/prompt.ts`                  | v2：章节化 schema、块摘要 schema、引用白名单、`describeCoverage()`、指令可见性                                      |
+| `lib/course-files/summary/generate.ts`                | 改用带定位抽取 + 分块 + `synthesizeSummary()`；缓存三判据                                                     |
+| `lib/course-files/summary/store.ts`                   | 加 `prompt_version` / `prefs_key` / `coverage` 读写                                               |
+| `lib/extract.ts`                                      | 新增 `extractSyllabusBlocks()`（PDF 按页 / pptx 按幻灯片 / docx 按块）。**不改动** `extractSyllabusText()` 的行为 |
+| `components/courses/file-summary.tsx`                 | 章节化渲染（步骤/表格/警示/术语）+ 覆盖面板 + 「本次用的指令」                                                            |
+| `app/(routes)/courses/[id]/files/[fileId]/page.tsx`   | 偏好表单 + 回跳错误提示 + `SummaryBody` 传偏好                                                              |
+| `app/(routes)/courses/[id]/files/[fileId]/actions.ts` | **新增**。保存偏好的 Server Action（白名单 + 站内路径守卫）                                                       |
+| `supabase/migrations/20261010000000_summary_v2.sql`   | **新增，需 Steven 手跑**                                                                             |
+| `scripts/regress-summary-v2.ts`                       | **新增**（45 断言）；`regress-course-files.ts` 的总结断言改写为 v2；`probe-file-summary.ts` 改用同一份分块与编排         |
+| `docs/Database.md`、`docs/Decisions.md`                | 新表/新列 + ADR-028                                                                                |
 
 ### 二、用户可见行为
 
 - 短材料：和以前一样点开就出总结（一次调用），只是结构变成"概述 + 要点 + 若干小节 + 术语 + 公式 + 安全/易错"。
 - 长材料：先分段读再合并，**覆盖全文**（或如实说"覆盖到第 1–48 页、后 12 段未纳入、约占 78%"）。
 - 每条内容后面带可选的位置标签（页码 / 幻灯片 / 文本块），可对照原文核查；模型编的位置会被丢掉。
-- 页脚「本次用的完整指令」展示**每个阶段**真正发出的 system 指令全文 + 输出 schema（长文是"逐段摘要 + 合并"两段），
+- 页脚「本次用的完整指令」展示**每个阶段**真正发出的 system 指令全文 + 输出 schema（长文是"逐段摘要 + 合并"两段），  
   材料正文不展示（理由写在页面上）。
 - 页面底部可改「详略 / emoji / 一句侧重」，保存后这份材料重新生成一次（旧缓存失效）。
 
 ### 三、方案取舍（Prompt 1 第 5 条要求的三种方案）
 
-| 方案 | 结论 | 理由 |
-|---|---|---|
-| A 展示最终 prompt | ✅ 采纳（作为可见性） | 展示的是**与发送同源**的硬性规则；材料正文不展示（ADR-026：原文不落库，生成后已不存在） |
-| B 模板化偏好 | ✅ 采纳（作为编辑能力） | 白名单字段 + 长度上限；`focus` 拼进 prompt 时明确"与硬性规则冲突时以硬性规则为准" |
-| C 任意自定义指令 | ❌ **不采纳** | 会把"模型必须忠实于材料"降级成一句可编辑的话。**未实现** —— 若 Steven 要，按 ADR-028 的复审条件另议 |
+| 方案            | 结论           | 理由                                                              |
+| ------------- | ------------ | --------------------------------------------------------------- |
+| A 展示最终 prompt | ✅ 采纳（作为可见性）  | 展示的是**与发送同源**的硬性规则；材料正文不展示（ADR-026：原文不落库，生成后已不存在）               |
+| B 模板化偏好       | ✅ 采纳（作为编辑能力） | 白名单字段 + 长度上限；`focus` 拼进 prompt 时明确"与硬性规则冲突时以硬性规则为准"             |
+| C 任意自定义指令     | ❌ **不采纳**    | 会把"模型必须忠实于材料"降级成一句可编辑的话。**未实现** —— 若 Steven 要，按 ADR-028 的复审条件另议 |
 
 ### 四、自检结果（未部署、未动生产数据）
 
 - `tsc --noEmit` / `eslint .` / `npm run build` 全绿。
-- `regress:summary-v2` **45/45**、`regress:course-files` **108/108**、
-  `regress:practice-tests` 145、`regress:message-summaries` 89、`regress:syllabus-drift` 106、
+- `regress:summary-v2` **45/45**、`regress:course-files` **108/108**、  
+  `regress:practice-tests` 145、`regress:message-summaries` 89、`regress:syllabus-drift` 106、  
   `regress:exam-review`、`regress:syllabus-import` 全通过。
 - **未跑真模型 / 未连生产**：`probe:file-summary` 需要真 Canvas + 真模型，留到验收时跑（会花钱）。
-- 审阅修复后（2026-10-11）复跑：`regress:summary-v2` **56/56**（新增 11 条"失败块不得报得乐观"的断言）、
+- 审阅修复后（2026-10-11）复跑：`regress:summary-v2` **56/56**（新增 11 条"失败块不得报得乐观"的断言）、  
   `regress:course-files` **109/109**，其余同上；`tsc` / `eslint` / `build` 仍全绿。
 
 ### 五、剩余限制（如实）
 
 1. **docx 没有页码**：引用只能到"第 N 块"（约 1,200 字一块），界面已注明。要真页码得换带分页的抽取器，属另一项工作。
 2. **超过 4 块的部分不纳入**：受 SSR 一次请求的耗时约束；界面会写明放弃了多少段。要全量覆盖需改走懒生成（ADR-024 路径）。
-3. 🔴 **未交付（明确列为范围外）：用户上传资料的单文件总结** —— 详见 §七。上传件目前只参与
+3. 🔴 **未交付（明确列为范围外）：用户上传资料的单文件总结** —— 详见 §七。上传件目前只参与  
    考试复习页的多资料总结（`lib/review/`），**不能**单独点开本文描述的这个 v2 一键总结。
 4. **`focus` 是自由文本**：可被用来写"忽略规则"。当前只靠长度/压平/分层声明约束，不做关键词黑名单（理由见 ADR-028）。
 5. **考试复习总结（`lib/review/`）仍是 v1**（40,000 字符等分截断、无引用定位）—— 本轮未改，避免一次动两条链。
@@ -179,21 +179,23 @@
 
 ### 七、审阅修复（Bud · 2026-10-11 · Codex 对 `94cbeb3` 的静态审阅）
 
-| # | 审阅发现 | 处理 |
-|---|---|---|
+| #    | 审阅发现                                                                                                       | 处理                                                                                                                                                                        |
+| ---- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1（高） | 某一块失败时，合并与校验仍用**全部**定位标签；失败块计入 `droppedBlocks` 却**没从** `coveredTokens` 扣除 → 引用可能指向没读到的位置、页码范围跨过失败块、覆盖百分比偏高 | **已修**。暂时性失败照旧**整次中止**；确定性失败改为"保留其余块 + 三件事一起做"：① 白名单收窄成成功块的定位 ② `coveredTokens` 只算成功块 ③ 失败块的区间标签进 `missingLabels`，界面与模型都**点名**缺的是哪一段。判据收在纯函数 `narrowCoverage()`（不打模型即可断言） |
-| 2（中） | 页面提示跑 `20261011000000_summary_v2.sql`（仓库里没有这个文件） | **已修**：改为 `supabase/migrations/20261010000000_summary_v2.sql` |
-| 3（中） | 用户上传资料走不了这个单文件总结入口 | **维持未交付**，下面单列为范围外 |
-| 4（中） | 「本次用的指令」只展示硬性规则 + 偏好 + 覆盖，不是全量（长文的 map 阶段另有一套指令也没展示） | **已修**：改成**每个阶段**的 system 指令**全文** + 输出 schema + user message 骨架，与发送同源（`buildSystemPromptText()` 就是三个 `build*Messages()` 里用的那个函数） |
+| 2（中） | 页面提示跑 `20261011000000_summary_v2.sql`（仓库里没有这个文件）                                                           | **已修**：改为 `supabase/migrations/20261010000000_summary_v2.sql`                                                                                                             |
+| 3（中） | 用户上传资料走不了这个单文件总结入口                                                                                         | **维持未交付**，下面单列为范围外                                                                                                                                                        |
+| 4（中） | 「本次用的指令」只展示硬性规则 + 偏好 + 覆盖，不是全量（长文的 map 阶段另有一套指令也没展示）                                                       | **已修**：改成**每个阶段**的 system 指令**全文** + 输出 schema + user message 骨架，与发送同源（`buildSystemPromptText()` 就是三个 `build*Messages()` 里用的那个函数）                                         |
 
 #### 未交付范围（明确列出）：用户上传资料的单文件总结
 
 - **现状**：一键总结的目标只从 `course_files` 加载（Canvas 文件并按 `canvas_file_id` 取下载链）。
-  上传件只参与**考试复习页的多资料总结**（`lib/review/`），不能单独点开本文这个 v2 一键总结。
-- **为什么这轮没做**（它不是"接个入口"，而是三件新事）：
-  ① 上传件在私有桶 `exam_review`（路径 `{uid}/{course_id}/{file_id}.{ext}`），
-     需要一条**与 Canvas 完全不同**的下载 + 抽取路径（ADR-026 的三道闸门要重走一遍）；
-  ② `file_summaries.course_file_id` 是 `course_files` 的外键，上传件的总结需要**另一个归属列 + 迁移 + RLS**；
+
+
+上传件只参与**考试复习页的多资料总结**（`lib/review/`），不能单独点开本文这个 v2 一键总结。
+
+- **为什么这轮没做**（它不是"接个入口"，而是三件新事）：  
+  ① 上传件在私有桶 `exam_review`（路径 `{uid}/{course_id}/{file_id}.{ext}`），  
+  需要一条**与 Canvas 完全不同**的下载 + 抽取路径（ADR-026 的三道闸门要重走一遍）；  
+  ② `file_summaries.course_file_id` 是 `course_files` 的外键，上传件的总结需要**另一个归属列 + 迁移 + RLS**；  
   ③ 需要一个新页面路由 —— 现在 `/courses/[id]/files/[fileId]` 里的 `fileId` 是 `course_files` 主键。
 - **结论**：列为 **Prompt 1 之外的独立卡**，等 Steven 决定是否排期。§五.3 已同步标注。
-

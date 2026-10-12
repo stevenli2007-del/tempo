@@ -30,6 +30,7 @@
 import { DETAIL_LIMITS } from './preferences'
 import type { SummaryPreferences } from './preferences'
 import type { ChunkPlan, LocatorKind } from './chunk'
+import { rangeLabel } from './chunk'
 import type { JSONSchema, LLMMessage } from '@/lib/llm/types'
 
 /** 写进 `llm_runs.prompt_version`。改 prompt 必须同步 +1（ADR-003 复审要能归因到版本）。 */
@@ -747,6 +748,16 @@ export type SummaryCoverage = {
    * 否则模型会引用一个"我们自己都没读到"的位置，而用户看不出来。
    */
   locators: string[]
+  /**
+   * **每一块各自**的定位标签（顺序 = 调用顺序；只记真正成功的块）。
+   *
+   * 🔴 为什么光有 `locators` 不够：map 阶段的**每一次**调用只收到它自己那一段的
+   * 标签（`buildChunkMessages` 传的是 `chunk.locators`），不是整份合并后的那一份。
+   * 只存合并结果的话，界面上的"逐段指令"就会拿"所有块标签合在一起"的版本冒充
+   * 每一次实际请求 —— 它看起来像全文指令，却不是任何一次调用真收到的东西。
+   * （复审 P1-1 发现的就是这一条。）
+   */
+  chunkLocators: string[][]
   firstLocator: string | null
   lastLocator: string | null
   locatorKind: LocatorKind
@@ -769,6 +780,7 @@ export function toCoverage(plan: ChunkPlan): SummaryCoverage {
     droppedBlocks: plan.droppedBlocks,
     missingLabels: [...plan.droppedLabels],
     locators,
+    chunkLocators: plan.chunks.map((chunk) => [...chunk.locators]),
     firstLocator: plan.firstLocator,
     lastLocator: plan.lastLocator,
     locatorKind: plan.locatorKind,
@@ -813,6 +825,9 @@ export function narrowCoverage(
     droppedBlocks: coverage.droppedBlocks + failedLabels.length,
     missingLabels: missing,
     locators,
+    // 失败块那一组整体拿掉：界面上就不再出现"第 2 次调用的指令"那一节
+    // （那一次请求确实没成功，展示它的指令等于展示一个没发出去的东西）。
+    chunkLocators: succeededChunks.map((chunk) => [...chunk.locators]),
     firstLocator: locators.length > 0 ? locators[0] : null,
     lastLocator: locators.length > 0 ? locators[locators.length - 1] : null,
   }
@@ -899,6 +914,8 @@ export function coverageLineForModel(coverage: SummaryCoverage): string {
 // ---------------------------------------------------------------
 
 export type InstructionStage = {
+  /** 列表 key（长文有 N 个逐段阶段，`key` 会重复，靠这个区分）。 */
+  id: string
   key: 'single' | 'map' | 'reduce'
   label: string
   /**
@@ -908,19 +925,27 @@ export type InstructionStage = {
    * `buildChunkMessages` / `buildMergeMessages` 里用的那个函数。
    * 另写一份"大概是这样"的摘要，用户核对的那份就会与真正发出的那份悄悄分叉，
    * 而这种分叉在 tsc / eslint / build 里全绿。
+   *
+   * 🔴 逐段阶段是**每一次调用一节**（N 次调用 N 节）：那 N 次的指令并不相同 ——
+   * 每次只列它自己那一段的定位标签。合成一节等于拿一份"谁都没收到过"的指令
+   * 冒充"本次完整指令"（复审 P1-1）。
    */
   system: string
   /** 这一阶段要求模型输出的结构（schema 原文 JSON，缩进 2）。 */
   schema: string
   /** user message 里**除材料正文之外**都有什么（正文按 ADR-026 不展示）。 */
   userNote: string
+  /** 这一阶段额外的说明（只在"展示的东西与发送的不完全一致"时才出现）。 */
+  note?: string
 }
 
 export type EffectiveInstructions = {
   version: string
   /**
-   * 这一次生成用到的**每一个**阶段的指令 —— 长文是「逐段摘要 + 合并」两段，
-   * 短材料只有一段。缺了 map 那段就等于漏掉了长文真正被约束的地方。
+   * 这一次生成用到的**每一次调用**的指令 —— 长文是「N 次逐段摘要 + 1 次合并」。
+   *
+   * 🔴 按**调用**而不是按"阶段种类"展开：逐段那 N 次调用的 system 指令**互不相同**
+   * （定位标签各段不同），合成一条就会漏掉真正的差异，也就不再是"本次完整指令"。
    */
   stages: InstructionStage[]
   preferences: SummaryPreferences
@@ -948,32 +973,23 @@ export function describeEffectiveInstructions(params: {
   coverage: SummaryCoverage
 }): EffectiveInstructions {
   const { prefs, coverage } = params
-  const locators = coverage.locators
   const finalSystem = buildSystemPromptText('final', {
     prefs,
     locatorKind: coverage.locatorKind,
-    locators,
+    locators: coverage.locators,
   })
 
   const stages: InstructionStage[] =
     coverage.mode === 'chunked'
       ? [
+          ...mapStages(prefs, coverage),
           {
-            key: 'map',
-            label: '第 1 步 · 逐段摘要（每段一次）',
-            system: buildSystemPromptText('chunk', {
-              prefs,
-              locatorKind: coverage.locatorKind,
-              locators,
-            }),
-            schema: JSON.stringify(chunkDigestSchema(), null, 2),
-            userNote:
-              '课程 / 文件 / 位置 ·「这是第 N/M 部分」· 该段的文字内容 · 该段自己的定位标签' +
-              '（每段只收到它自己那几个，不是整份的）',
-          },
-          {
+            id: 'reduce',
             key: 'reduce',
-            label: '第 2 步 · 合并成最终总结',
+            label:
+              coverage.locators.length > 0
+                ? `第 2 步 · 合并成最终总结（1 次调用 · 可引用全部 ${coverage.locators.length} 个位置）`
+                : '第 2 步 · 合并成最终总结（1 次调用）',
             system: finalSystem,
             schema: JSON.stringify(summarySchema(), null, 2),
             userNote:
@@ -983,6 +999,7 @@ export function describeEffectiveInstructions(params: {
         ]
       : [
           {
+            id: 'single',
             key: 'single',
             label: '一次生成（材料一次读完）',
             system: finalSystem,
@@ -996,8 +1013,65 @@ export function describeEffectiveInstructions(params: {
     stages,
     preferences: prefs,
     coverage: describeCoverage(coverage),
-    note: '上面是本次真正发给模型的 system 指令全文与输出 schema；user message 里另有课程/文件/位置与材料正文 —— 正文不展示，它只在这次请求的内存里存在过（ADR-026）。要看原文请点右上角的「原文 ↗」。',
+    note: '上面是本次**每一次**调用真正发出的 system 指令全文与输出 schema；user message 里另有课程/文件/位置与材料正文 —— 正文不展示，它只在这次请求的内存里存在过（ADR-026）。要看原文请点右上角的「原文 ↗」。',
   }
+}
+
+/**
+ * 逐段（map）阶段的指令 —— **一次调用一节**。
+ *
+ * 🔴 为什么不是合成一节：每次调用只收到它自己那一段的定位标签。合成一节
+ * 只能拿"全部标签合并"的版本，而那个版本**没有任何一次调用真的收到过** ——
+ * 展示它等于把模板说成实际请求（复审 P1-1）。
+ */
+function mapStages(prefs: SummaryPreferences, coverage: SummaryCoverage): InstructionStage[] {
+  const schema = JSON.stringify(chunkDigestSchema(), null, 2)
+
+  // 没有逐段分组（老行 / 被手改过的行）→ 退化成一节，并**明说**它是什么。
+  // 宁可标注"这不是逐段的实际内容"，也不拿合并版默默冒充。
+  if (coverage.chunkLocators.length === 0) {
+    return [
+      {
+        id: 'map',
+        key: 'map',
+        label: '第 1 步 · 逐段摘要（每段一次）',
+        system: buildSystemPromptText('chunk', {
+          prefs,
+          locatorKind: coverage.locatorKind,
+          locators: coverage.locators,
+        }),
+        schema,
+        userNote: '课程 / 文件 / 位置 ·「这是第 N/M 部分」· 该段的文字内容 · 该段自己的定位标签',
+        note: '⚠️ 这一行没有记录"每段各自的定位标签"，上面展示的是**全部标签合并后**的版本 —— 每一次实际调用只收到它自己那一段。重新生成一次就会逐段展示。',
+      },
+    ]
+  }
+
+  const total = coverage.chunkLocators.length
+
+  return coverage.chunkLocators.map((locators, index) => {
+    const range = rangeLabel(locators)
+
+    return {
+      id: `map-${index + 1}`,
+      key: 'map',
+      label:
+        `第 1 步 · 逐段摘要（第 ${index + 1}/${total} 次调用` +
+        `${range === '' ? '' : ` · 只给了它 ${range}`}）`,
+      system: buildSystemPromptText('chunk', {
+        prefs,
+        locatorKind: coverage.locatorKind,
+        // 就是这一次调用传进去的那一份 —— `synthesize.ts` 里传的是 `chunk.locators`。
+        locators,
+      }),
+      schema,
+      userNote:
+        `课程 / 文件 / 位置 ·「这是第 ${index + 1}/${total} 部分」· 该段的文字内容 · ` +
+        (range === ''
+          ? '这份材料拿不到位置信息'
+          : `该段自己的定位标签（只有 ${range} 这几个，不是整份的）`),
+    }
+  })
 }
 
 // ---------------------------------------------------------------

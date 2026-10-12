@@ -236,6 +236,9 @@ function readCoverage(raw: unknown): SummaryCoverage | null {
     // 现编一句"后面还有 N 段" —— 缺口可能在中间，编出来就是假的。
     missingLabels: readStringList(record.missingLabels),
     locators: readStringList(record.locators),
+    // 逐段分组缺失 = 老行（或手改过的行）。**不**拿 `locators` 现编一份分组 ——
+    // 那会让界面把"全部标签合并版"当成每一次逐段调用实际收到的指令展示。
+    chunkLocators: readStringListList(record.chunkLocators),
     firstLocator: typeof record.firstLocator === 'string' ? record.firstLocator : null,
     lastLocator: typeof record.lastLocator === 'string' ? record.lastLocator : null,
     locatorKind:
@@ -243,6 +246,16 @@ function readCoverage(raw: unknown): SummaryCoverage | null {
         ? record.locatorKind
         : null,
   }
+}
+
+function readStringListList(raw: unknown): string[][] {
+  if (!Array.isArray(raw)) return []
+  const out: string[][] = []
+  for (const entry of raw) {
+    if (!Array.isArray(entry)) continue
+    out.push(entry.filter((item): item is string => typeof item === 'string'))
+  }
+  return out
 }
 
 function readTable(raw: unknown): FileSummaryPayload['sections'][number]['table'] {

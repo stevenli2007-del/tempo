@@ -492,7 +492,7 @@ CREATE UNIQUE INDEX course_files_course_file_unique
 | `error_message` | text (nullable) | 失败原因（精简、**不含课件内容**） |
 | `prompt_version` | text (**P1-1**) | 生成时的 prompt 版本（`v1` / `v2`）。**缓存失效判据之一**：与代码常量不同 = 重算 |
 | `prefs_key` | text (**P1-1**) | 生成时的偏好键（`detail|emoji|focus`）。**缓存失效判据之一**：用户改偏好即重算 |
-| `coverage` | jsonb (**P1-1**, nullable) | 覆盖事实 `{ mode, chunkCount, coveredTokens, totalTokens, droppedBlocks, missingLabels[], locators[], firstLocator, lastLocator, locatorKind }`。**只含定位标签与计数，不含原文**。🔴 `missingLabels` 是**缺口点名**（不是"后面还有 N 段"）—— 某一块没总结成功时缺口在中间，光有数量会撒谎；`locators` 是**成功块**的定位白名单（失败块的位置不在里面） |
+| `coverage` | jsonb (**P1-1**, nullable) | 覆盖事实 `{ mode, chunkCount, coveredTokens, totalTokens, droppedBlocks, missingLabels[], locators[], chunkLocators[][], firstLocator, lastLocator, locatorKind }`。**只含定位标签与计数，不含原文**。🔴 `missingLabels` 是**缺口点名**（不是"后面还有 N 段"）—— 某一块没总结成功时缺口在中间，光有数量会撒谎；`locators` 是**成功块**的定位白名单（失败块的位置不在里面）；`chunkLocators` 是**每一块各自**的标签 —— 逐段的每一次调用只收到它自己那一段，缺了它"本次用的指令"就只能拿合并版冒充单次调用 |
 | `created_at` / `updated_at` | timestamptz | |
 
 **主键**：`PRIMARY KEY (course_file_id, locale)` —— 并发点开或流式渲染重入时靠它收敛，

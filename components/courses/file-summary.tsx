@@ -275,8 +275,11 @@ function Table({ section }: { section: SummarySection }) {
 /**
  * 「本次用的指令」—— 用户要的"能看到发给 AI 的是什么"。
  *
- * 🔴 展示的是**全量**：每个阶段的 system 指令全文 + 输出 schema + user message 的骨架。
+ * 🔴 展示的是**全量**：每一次调用的 system 指令全文 + 输出 schema + user message 的骨架。
  * 与发送同源（都是 `buildSystemPromptText()` 出来的），不是另写一句"我们大概让它做了什么"。
+ *
+ * 🔴 逐段（map）阶段是**一次调用一节**：那几次调用的指令互不相同（各自只列自己那段
+ * 的定位标签），合成一节就只能拿"全部标签合并版"冒充 —— 那不是任何一次调用收到的东西。
  * 材料正文不在这里（ADR-026：原文不落库、不进日志，生成结束后已不存在）。
  */
 function Instructions({
@@ -295,7 +298,7 @@ function Instructions({
     <details className="mt-5 border-t border-border pt-3">
       <summary className="cursor-pointer text-xs text-ink-faint hover:text-foreground">
         本次用的完整指令（{info.version}
-        {info.stages.length > 1 ? ` · ${info.stages.length} 个阶段` : ''}）
+        {info.stages.length > 1 ? ` · ${info.stages.length} 次调用` : ' · 1 次调用'}）
       </summary>
 
       <p className="mt-2 text-xs text-ink-faint">
@@ -305,8 +308,12 @@ function Instructions({
       <p className="mt-1 text-xs text-ink-faint">覆盖：{info.coverage}</p>
 
       {info.stages.map((stage) => (
-        <div key={stage.key} className="mt-4">
+        <div key={stage.id} className="mt-4">
           <h3 className="text-xs font-medium text-ink-muted">{stage.label}</h3>
+
+          {stage.note === undefined ? null : (
+            <p className="mt-1 text-xs text-ink-faint">{stage.note}</p>
+          )}
 
           <pre className="mt-1.5 max-h-96 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/40 p-3 text-[11px] leading-relaxed text-ink-muted">
             {stage.system}
@@ -339,6 +346,7 @@ function emptyCoverage(): SummaryCoverage {
     droppedBlocks: 0,
     missingLabels: [],
     locators: [],
+    chunkLocators: [],
     firstLocator: null,
     lastLocator: null,
     locatorKind: null,

@@ -31,8 +31,12 @@ import {
   preferencesKey,
 } from "@/lib/course-files/summary/preferences"
 import {
+  buildChunkMessages,
+  buildMergeMessages,
+  buildSummaryMessages,
   coverageLineForModel,
   describeCoverage,
+  describeEffectiveInstructions,
   narrowCoverage,
   toCoverage,
   validateChunkDigest,
@@ -166,6 +170,18 @@ console.log("describeCoverage（覆盖不全必须说成人话）")
 {
   const full = toCoverage(planSummaryChunks(blocks(3), { locatorKind: "page" }))
   check("全文覆盖：说'全文已覆盖'", describeCoverage(full).includes("全文已覆盖"))
+  const chunkedPlan = planSummaryChunks(blocks(600), { locatorKind: "page" })
+  const chunkedCoverage = toCoverage(chunkedPlan)
+  check(
+    "🔴 逐段分组 = 每一块自己的标签（不是合并成一份）",
+    chunkedCoverage.chunkLocators.length === chunkedPlan.chunks.length &&
+      chunkedCoverage.chunkLocators.every(
+        (group, index) => group.join() === chunkedPlan.chunks[index].locators.join(),
+      ) &&
+      // 每一组必须**明显少于**合并后的全量 —— 相等就是"根本没分组"。
+      chunkedCoverage.chunkLocators[0].length < chunkedCoverage.locators.length,
+    JSON.stringify(chunkedCoverage.chunkLocators.map((group) => group.length)),
+  )
 
   const partial = toCoverage(planSummaryChunks(blocks(600), { locatorKind: "page" }))
   const text = describeCoverage(partial)
@@ -214,6 +230,16 @@ console.log("narrowCoverage（某一块失败 → 覆盖必须报得**比实际�
     "🔴 缺口**点名**（不是'后面还有 N 段'）",
     narrowed.missingLabels[0] === failedChunk.label,
     narrowed.missingLabels.join(),
+  )
+  check(
+    "🔴 逐段分组只留成功块（界面才不会展示那次没成功的调用的指令）",
+    narrowed.chunkLocators.length === succeeded.length &&
+      narrowed.chunkLocators.every((group, index) => group.join() === succeeded[index].locators.join()),
+    `${narrowed.chunkLocators.length}`,
+  )
+  check(
+    "🔴 失败块那一组整体不在里面（不是留一个空数组）",
+    narrowed.chunkLocators.every((group) => group.join() !== failedChunk.locators.join()),
   )
   check(
     "缺口排在被放弃的尾部之前（它不一定在末尾）",
@@ -315,6 +341,123 @@ console.log("validateChunkDigest（map 阶段的中间产物）")
   const empty = validateChunkDigest({ heading: "", points: [], terms: [], formulas: [], cautions: [] })
   check("🔴 整块全空 → 判失败（这一块没读出内容）", empty.ok === false)
   check("非对象 → 失败", validateChunkDigest("一段话").ok === false)
+}
+
+console.log("")
+console.log("describeEffectiveInstructions（「本次用的指令」必须逐次调用对得上）")
+{
+  const prefs = DEFAULT_SUMMARY_PREFERENCES
+  const meta = { fileName: "lab.pdf", folderPath: "", courseName: "CHEM 1AL" }
+
+  // ---- 短材料：一次调用 ----
+  const shortPlan = planSummaryChunks(blocks(2), { locatorKind: "page" })
+  const short = describeEffectiveInstructions({ prefs, coverage: toCoverage(shortPlan) })
+  check("短材料 → 1 节（1 次调用）", short.stages.length === 1, String(short.stages.length))
+  check(
+    "🔴 短材料那一节 = buildSummaryMessages 真正发出的 system",
+    short.stages[0]?.system ===
+      buildSummaryMessages({
+        ...meta,
+        text: "材料",
+        prefs,
+        locators: plannedLocators(shortPlan),
+        locatorKind: "page",
+        coverageLine: "",
+      })[0]?.content,
+  )
+
+  // ---- 长材料：N 次逐段 + 1 次合并 ----
+  const plan = planSummaryChunks(blocks(600), { locatorKind: "page" })
+  const coverage = toCoverage(plan)
+  const info = describeEffectiveInstructions({ prefs, coverage })
+  const maps = info.stages.filter((stage) => stage.key === "map")
+
+  check("前置：确实是分块路径", plan.mode === "chunked" && plan.chunks.length >= 2)
+  check(
+    "🔴 逐段阶段 = 一次调用一节（不是把所有块合成一节）",
+    maps.length === plan.chunks.length,
+    `${maps.length} vs ${plan.chunks.length}`,
+  )
+  check(
+    "🔴 每一节的 system = 那一次 buildChunkMessages 真正发出的（逐段逐个比对）",
+    maps.every(
+      (stage, index) =>
+        stage.system ===
+        buildChunkMessages({
+          ...meta,
+          chunkLabel: plan.chunks[index].label,
+          chunkIndex: plan.chunks[index].index,
+          chunkCount: plan.chunks.length,
+          text: "材料",
+          prefs,
+          locators: plan.chunks[index].locators,
+          locatorKind: "page",
+        })[0]?.content,
+    ),
+  )
+
+  const first = maps[0]
+  check(
+    "🔴 第 1 节里**只有**它自己那一段的标签（有合并版 = 拿模板冒充单次调用）",
+    first !== undefined &&
+      first.system.includes(plan.chunks[0].locators[0]) &&
+      plan.chunks.slice(1).every((chunk) => !first.system.includes(chunk.locators[0])),
+    first?.system.slice(-160),
+  )
+  check(
+    "每一节的标题点名这次收到哪一段",
+    first !== undefined && first.label.includes(plan.chunks[0].label),
+    first?.label,
+  )
+  check(
+    "节 id 唯一（N 次逐段调用不会撞 React key）",
+    new Set(info.stages.map((stage) => stage.id)).size === info.stages.length,
+  )
+
+  const reduce = info.stages.find((stage) => stage.key === "reduce")
+  check(
+    "🔴 合并那一节 = buildMergeMessages 真正发出的 system",
+    reduce?.system ===
+      buildMergeMessages({
+        ...meta,
+        digests: [],
+        prefs,
+        locatorKind: "page",
+        allLocators: coverage.locators,
+        coverageLine: "",
+      })[0]?.content,
+  )
+
+  // ---- 某一块失败：那一节不再展示（那次调用没成功） ----
+  const narrowed = narrowCoverage(coverage, {
+    succeededChunks: plan.chunks.filter((_, index) => index !== 1),
+    failedLabels: [plan.chunks[1].label],
+  })
+  const narrowedInfo = describeEffectiveInstructions({ prefs, coverage: narrowed })
+  check(
+    "🔴 失败块那一节**不**展示（它没成功，展示它的指令 = 展示没发出去的东西）",
+    narrowedInfo.stages.filter((stage) => stage.key === "map").length ===
+      narrowed.chunkLocators.length,
+    `${narrowedInfo.stages.filter((stage) => stage.key === "map").length} vs ${narrowed.chunkLocators.length}`,
+  )
+  check(
+    "🔴 收窄后仍逐段对得上（成功块各自的标签，不是合并版）",
+    narrowedInfo.stages
+      .filter((stage) => stage.key === "map")
+      .every((stage, index) => stage.system.includes(narrowed.chunkLocators[index][0])),
+  )
+
+  // ---- 老行（没有逐段分组记录）→ 明说它是合并版，不默默冒充 ----
+  const legacyInfo = describeEffectiveInstructions({
+    prefs,
+    coverage: { ...coverage, chunkLocators: [] },
+  })
+  const legacyMap = legacyInfo.stages.find((stage) => stage.key === "map")
+  check(
+    "🔴 没有逐段分组记录 → 明说这是合并版（不冒充逐段实际指令）",
+    legacyMap?.note?.includes("合并") === true,
+    legacyMap?.note ?? "(无 note)",
+  )
 }
 
 console.log("")

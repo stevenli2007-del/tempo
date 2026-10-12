@@ -91,8 +91,13 @@ export const HARD_CHUNK_TOKEN_BUDGET = 40_000
  */
 export const MAX_CHUNKS = 4
 
-/** 块的区间标签。单块就是它自己，多块取首尾。 */
-function rangeLabel(locators: readonly string[]): string {
+/**
+ * 块的区间标签。单块就是它自己，多块取首尾。
+ *
+ * **导出**：「本次用的指令」面板要给每一次逐段调用标出"这次收到的是哪一段"，
+ * 标签的写法必须与分块时用的是同一份（另写一份就会分叉）。
+ */
+export function rangeLabel(locators: readonly string[]): string {
   if (locators.length === 0) return ''
   if (locators.length === 1) return locators[0]
   return `${locators[0]} – ${locators[locators.length - 1]}`
