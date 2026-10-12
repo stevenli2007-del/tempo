@@ -55,7 +55,7 @@ alter table public.file_summaries
   add column if not exists coverage jsonb;
 
 comment on column public.file_summaries.coverage is
-  '覆盖事实 { mode, chunkCount, coveredTokens, totalTokens, droppedBlocks, missingLabels[], locators[], chunkLocators[][], firstLocator, lastLocator, locatorKind }。供界面如实说明"读了多少、缺了哪一段"；只含定位标签与计数，不含材料原文。🔴 missingLabels 是缺口点名（某一块失败时缺口可能在中间，只报数量会撒谎）；locators 是成功块的定位白名单，失败块的位置不在里面；chunkLocators 是**每一块各自**的标签（逐段的每一次调用只收到它自己那一段 —— 缺了它，界面就没法逐次展示真实指令，只能拿合并版冒充）。';
+  '覆盖事实 { mode, chunkCount, coveredTokens, totalTokens, droppedBlocks, missingLabels[], locators[], mapCalls[{index,total,locators[]}], firstLocator, lastLocator, locatorKind }。供界面如实说明"读了多少、缺了哪一段"，并逐次还原"本次用的指令"；只含定位标签与计数，不含材料原文。🔴 missingLabels 是缺口点名（某一块失败时缺口可能在中间，只报数量会撒谎）；locators 是成功块的定位白名单，失败块的位置不在里面；mapCalls 记录逐段的每一次调用各自收到哪几个标签，index/total 是**原始计划**的编号 —— 某块失败后**不重新编号**，否则模型收到的"第 3/4 部分"会被显示成"第 2/3 部分"。';
 
 -- ---------------------------------------------------------------------------
 -- 二、新表 `summary_preferences`（用户级总结偏好）

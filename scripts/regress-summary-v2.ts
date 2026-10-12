@@ -173,14 +173,17 @@ console.log("describeCoverage（覆盖不全必须说成人话）")
   const chunkedPlan = planSummaryChunks(blocks(600), { locatorKind: "page" })
   const chunkedCoverage = toCoverage(chunkedPlan)
   check(
-    "🔴 逐段分组 = 每一块自己的标签（不是合并成一份）",
-    chunkedCoverage.chunkLocators.length === chunkedPlan.chunks.length &&
-      chunkedCoverage.chunkLocators.every(
-        (group, index) => group.join() === chunkedPlan.chunks[index].locators.join(),
+    "🔴 逐段调用记录 = 每一块自己的标签 + **原始编号**",
+    chunkedCoverage.mapCalls.length === chunkedPlan.chunks.length &&
+      chunkedCoverage.mapCalls.every(
+        (call, index) =>
+          call.index === chunkedPlan.chunks[index].index &&
+          call.total === chunkedPlan.chunks.length &&
+          call.locators.join() === chunkedPlan.chunks[index].locators.join(),
       ) &&
       // 每一组必须**明显少于**合并后的全量 —— 相等就是"根本没分组"。
-      chunkedCoverage.chunkLocators[0].length < chunkedCoverage.locators.length,
-    JSON.stringify(chunkedCoverage.chunkLocators.map((group) => group.length)),
+      chunkedCoverage.mapCalls[0].locators.length < chunkedCoverage.locators.length,
+    JSON.stringify(chunkedCoverage.mapCalls.map((call) => `${call.index}/${call.total}:${call.locators.length}`)),
   )
 
   const partial = toCoverage(planSummaryChunks(blocks(600), { locatorKind: "page" }))
@@ -204,8 +207,14 @@ console.log("narrowCoverage（某一块失败 → 覆盖必须报得**比实际�
 
   const failedChunk = plan.chunks[1]
   const failedLabels = [failedChunk.label]
-  const succeeded = plan.chunks.filter((_, index) => index !== 1)
-  const narrowed = narrowCoverage(base, { succeededChunks: succeeded, failedLabels })
+  const succeeded = plan.chunks
+    .filter((_, index) => index !== 1)
+    .map((chunk) => ({ index: chunk.index, locators: chunk.locators, tokens: chunk.tokens }))
+  const narrowed = narrowCoverage(base, {
+    succeededChunks: succeeded,
+    failedLabels,
+    chunkTotal: plan.chunks.length,
+  })
 
   check(
     "🔴 块数只数成功的（不能说'分 4 段读入'而实际只有 3 段）",
@@ -232,14 +241,23 @@ console.log("narrowCoverage（某一块失败 → 覆盖必须报得**比实际�
     narrowed.missingLabels.join(),
   )
   check(
-    "🔴 逐段分组只留成功块（界面才不会展示那次没成功的调用的指令）",
-    narrowed.chunkLocators.length === succeeded.length &&
-      narrowed.chunkLocators.every((group, index) => group.join() === succeeded[index].locators.join()),
-    `${narrowed.chunkLocators.length}`,
+    "🔴 逐段调用记录只留成功块（界面才不会展示那次没成功的调用的指令）",
+    narrowed.mapCalls.length === succeeded.length &&
+      narrowed.mapCalls.every(
+        (call, index) => call.locators.join() === succeeded[index].locators.join(),
+      ),
+    `${narrowed.mapCalls.length}`,
   )
   check(
     "🔴 失败块那一组整体不在里面（不是留一个空数组）",
-    narrowed.chunkLocators.every((group) => group.join() !== failedChunk.locators.join()),
+    narrowed.mapCalls.every((call) => call.locators.join() !== failedChunk.locators.join()),
+  )
+  check(
+    "🔴 留下来的调用**保留原始编号**（第 3/4 不能变成第 2/3）",
+    narrowed.mapCalls.every(
+      (call, index) => call.index === succeeded[index].index && call.total === plan.chunks.length,
+    ),
+    narrowed.mapCalls.map((call) => `${call.index}/${call.total}`).join(),
   )
   check(
     "缺口排在被放弃的尾部之前（它不一定在末尾）",
@@ -430,27 +448,58 @@ console.log("describeEffectiveInstructions（「本次用的指令」必须逐�
 
   // ---- 某一块失败：那一节不再展示（那次调用没成功） ----
   const narrowed = narrowCoverage(coverage, {
-    succeededChunks: plan.chunks.filter((_, index) => index !== 1),
+    succeededChunks: plan.chunks
+      .filter((_, index) => index !== 1)
+      .map((chunk) => ({ index: chunk.index, locators: chunk.locators, tokens: chunk.tokens })),
     failedLabels: [plan.chunks[1].label],
+    chunkTotal: plan.chunks.length,
   })
   const narrowedInfo = describeEffectiveInstructions({ prefs, coverage: narrowed })
+  const narrowedMaps = narrowedInfo.stages.filter((stage) => stage.key === "map")
   check(
     "🔴 失败块那一节**不**展示（它没成功，展示它的指令 = 展示没发出去的东西）",
-    narrowedInfo.stages.filter((stage) => stage.key === "map").length ===
-      narrowed.chunkLocators.length,
-    `${narrowedInfo.stages.filter((stage) => stage.key === "map").length} vs ${narrowed.chunkLocators.length}`,
+    narrowedMaps.length === narrowed.mapCalls.length,
+    `${narrowedMaps.length} vs ${narrowed.mapCalls.length}`,
   )
   check(
     "🔴 收窄后仍逐段对得上（成功块各自的标签，不是合并版）",
-    narrowedInfo.stages
-      .filter((stage) => stage.key === "map")
-      .every((stage, index) => stage.system.includes(narrowed.chunkLocators[index][0])),
+    narrowedMaps.every((stage, index) => stage.system.includes(narrowed.mapCalls[index].locators[0])),
+  )
+  // 复审第三轮：编号必须仍是**原始**编号（第 3/4 部分），不能按成功列表重排成 2/3。
+  check(
+    "🔴 收窄后 user message 里的编号仍是原始的（'第 3/4 部分'不变成'第 2/3'）",
+    narrowedMaps.every((stage, index) => {
+      const call = narrowed.mapCalls[index]
+      return (
+        stage.label.includes(`第 ${call.index + 1}/${call.total} 次调用`) &&
+        stage.userNote.includes(`这是第 ${call.index + 1}/${call.total} 部分`)
+      )
+    }),
+    narrowedMaps.map((stage) => stage.label).join(" | "),
+  )
+  check(
+    "🔴 展示的编号 = 那次调用 user message 里的编号（拿真实 user message 对）",
+    narrowedMaps.every(
+      (stage, index) =>
+        stage.userNote.includes(
+          buildChunkMessages({
+            ...meta,
+            chunkLabel: "x",
+            chunkIndex: narrowed.mapCalls[index].index,
+            chunkCount: narrowed.mapCalls[index].total,
+            text: "材料",
+            prefs,
+            locators: narrowed.mapCalls[index].locators,
+            locatorKind: "page",
+          })[1]?.content.match(/第 \d+\/\d+ 部分/)?.[0] ?? "第 ?/? 部分",
+        ),
+    ),
   )
 
-  // ---- 老行（没有逐段分组记录）→ 明说它是合并版，不默默冒充 ----
+  // ---- 老行（没有逐段调用记录）→ 明说它是合并版，不默默冒充 ----
   const legacyInfo = describeEffectiveInstructions({
     prefs,
-    coverage: { ...coverage, chunkLocators: [] },
+    coverage: { ...coverage, mapCalls: [] },
   })
   const legacyMap = legacyInfo.stages.find((stage) => stage.key === "map")
   check(

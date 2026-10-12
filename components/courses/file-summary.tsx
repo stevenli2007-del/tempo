@@ -346,7 +346,7 @@ function emptyCoverage(): SummaryCoverage {
     droppedBlocks: 0,
     missingLabels: [],
     locators: [],
-    chunkLocators: [],
+    mapCalls: [],
     firstLocator: null,
     lastLocator: null,
     locatorKind: null,

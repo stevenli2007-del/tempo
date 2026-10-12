@@ -720,6 +720,21 @@ function emptyDigest(): ChunkDigest {
 // 覆盖情况（给界面的一句话）
 // ---------------------------------------------------------------
 
+/**
+ * 逐段阶段**一次调用**的事实（界面要能逐次还原那次请求）。
+ *
+ * 三个字段都是"那次调用收到的原样"，不是事后重算的：
+ * 编号一旦按"成功列表里的位置"重排，就与模型真正看到的 user message 对不上。
+ */
+export type MapCall = {
+  /** 这次调用在**原始分块计划**里的序号（0 起）。失败块被排除后**不重新编号**。 */
+  index: number
+  /** 这次调用被告知的总段数 = 原始计划的块数（**不是**"成功了几块"）。 */
+  total: number
+  /** 这次调用只收到的定位标签。 */
+  locators: string[]
+}
+
 export type SummaryCoverage = {
   mode: 'single' | 'chunked'
   /**
@@ -749,15 +764,19 @@ export type SummaryCoverage = {
    */
   locators: string[]
   /**
-   * **每一块各自**的定位标签（顺序 = 调用顺序；只记真正成功的块）。
+   * **逐段（map）阶段的每一次调用**（顺序 = 调用顺序；只记真正成功的那些次）。
    *
    * 🔴 为什么光有 `locators` 不够：map 阶段的**每一次**调用只收到它自己那一段的
    * 标签（`buildChunkMessages` 传的是 `chunk.locators`），不是整份合并后的那一份。
    * 只存合并结果的话，界面上的"逐段指令"就会拿"所有块标签合在一起"的版本冒充
    * 每一次实际请求 —— 它看起来像全文指令，却不是任何一次调用真收到的东西。
-   * （复审 P1-1 发现的就是这一条。）
+   *
+   * 🔴 为什么必须连**原始编号**一起记：user message 里写的是"第 `index+1`/`total`
+   * 部分"，`total` 是**原始计划的块数**。只有成功块的标签数组的话，界面只能按
+   * "在成功列表里的位置"重新编号 —— 第 2 块失败时，实际收到的"第 3/4 部分"
+   * 会被显示成"第 2/3 部分"（复审 P1-1 第三轮）。
    */
-  chunkLocators: string[][]
+  mapCalls: MapCall[]
   firstLocator: string | null
   lastLocator: string | null
   locatorKind: LocatorKind
@@ -780,7 +799,12 @@ export function toCoverage(plan: ChunkPlan): SummaryCoverage {
     droppedBlocks: plan.droppedBlocks,
     missingLabels: [...plan.droppedLabels],
     locators,
-    chunkLocators: plan.chunks.map((chunk) => [...chunk.locators]),
+    // 编号是**原始计划**的编号：后面某一块失败时也不会被重新编号。
+    mapCalls: plan.chunks.map((chunk) => ({
+      index: chunk.index,
+      total: plan.chunks.length,
+      locators: [...chunk.locators],
+    })),
     firstLocator: plan.firstLocator,
     lastLocator: plan.lastLocator,
     locatorKind: plan.locatorKind,
@@ -801,13 +825,19 @@ export function toCoverage(plan: ChunkPlan): SummaryCoverage {
 export function narrowCoverage(
   coverage: SummaryCoverage,
   params: {
-    /** 成功出摘要的块（按原顺序）。 */
-    succeededChunks: readonly { locators: readonly string[]; tokens: number }[]
+    /** 成功出摘要的块（按原顺序，`index` 是**原始计划**里的序号）。 */
+    succeededChunks: readonly {
+      index: number
+      locators: readonly string[]
+      tokens: number
+    }[]
     /** 没成功 / 读出空的块的区间标签。 */
     failedLabels: readonly string[]
+    /** 原始计划里的块数（**含**失败的那些）—— 逐段调用被告知的"共 N 部分"。 */
+    chunkTotal: number
   },
 ): SummaryCoverage {
-  const { succeededChunks, failedLabels } = params
+  const { succeededChunks, failedLabels, chunkTotal } = params
 
   const locators: string[] = []
   for (const chunk of succeededChunks) {
@@ -825,9 +855,15 @@ export function narrowCoverage(
     droppedBlocks: coverage.droppedBlocks + failedLabels.length,
     missingLabels: missing,
     locators,
-    // 失败块那一组整体拿掉：界面上就不再出现"第 2 次调用的指令"那一节
+    // 失败块那一次调用整体拿掉：界面上就不再出现"那一次调用的指令"
     // （那一次请求确实没成功，展示它的指令等于展示一个没发出去的东西）。
-    chunkLocators: succeededChunks.map((chunk) => [...chunk.locators]),
+    // 🔴 留下来的**保留原始编号**（`chunkTotal` 也是原始块数）：重新编号的话，
+    // 界面会写"第 2/3 部分"，而模型那次收到的 user message 写的是"第 3/4 部分"。
+    mapCalls: succeededChunks.map((chunk) => ({
+      index: chunk.index,
+      total: chunkTotal,
+      locators: [...chunk.locators],
+    })),
     firstLocator: locators.length > 0 ? locators[0] : null,
     lastLocator: locators.length > 0 ? locators[locators.length - 1] : null,
   }
@@ -1027,9 +1063,9 @@ export function describeEffectiveInstructions(params: {
 function mapStages(prefs: SummaryPreferences, coverage: SummaryCoverage): InstructionStage[] {
   const schema = JSON.stringify(chunkDigestSchema(), null, 2)
 
-  // 没有逐段分组（老行 / 被手改过的行）→ 退化成一节，并**明说**它是什么。
+  // 没有逐段记录（老行 / 被手改过的行）→ 退化成一节，并**明说**它是什么。
   // 宁可标注"这不是逐段的实际内容"，也不拿合并版默默冒充。
-  if (coverage.chunkLocators.length === 0) {
+  if (coverage.mapCalls.length === 0) {
     return [
       {
         id: 'map',
@@ -1042,31 +1078,32 @@ function mapStages(prefs: SummaryPreferences, coverage: SummaryCoverage): Instru
         }),
         schema,
         userNote: '课程 / 文件 / 位置 ·「这是第 N/M 部分」· 该段的文字内容 · 该段自己的定位标签',
-        note: '⚠️ 这一行没有记录"每段各自的定位标签"，上面展示的是**全部标签合并后**的版本 —— 每一次实际调用只收到它自己那一段。重新生成一次就会逐段展示。',
+        note: '⚠️ 这一行没有记录"每次逐段调用收到的是什么"，上面展示的是**全部标签合并后**的版本 —— 每一次实际调用只收到它自己那一段。重新生成一次就会逐段展示。',
       },
     ]
   }
 
-  const total = coverage.chunkLocators.length
-
-  return coverage.chunkLocators.map((locators, index) => {
-    const range = rangeLabel(locators)
+  return coverage.mapCalls.map((call) => {
+    const range = rangeLabel(call.locators)
+    // 🔴 用**原始编号**（`call.index` / `call.total`），不是"在成功列表里的位置"：
+    // user message 里写的就是"第 index+1/total 部分"，重新编号就与模型看到的不一致。
+    const ordinal = `${call.index + 1}/${call.total}`
 
     return {
-      id: `map-${index + 1}`,
+      id: `map-${call.index + 1}`,
       key: 'map',
       label:
-        `第 1 步 · 逐段摘要（第 ${index + 1}/${total} 次调用` +
+        `第 1 步 · 逐段摘要（第 ${ordinal} 次调用` +
         `${range === '' ? '' : ` · 只给了它 ${range}`}）`,
       system: buildSystemPromptText('chunk', {
         prefs,
         locatorKind: coverage.locatorKind,
         // 就是这一次调用传进去的那一份 —— `synthesize.ts` 里传的是 `chunk.locators`。
-        locators,
+        locators: call.locators,
       }),
       schema,
       userNote:
-        `课程 / 文件 / 位置 ·「这是第 ${index + 1}/${total} 部分」· 该段的文字内容 · ` +
+        `课程 / 文件 / 位置 ·「这是第 ${ordinal} 部分」· 该段的文字内容 · ` +
         (range === ''
           ? '这份材料拿不到位置信息'
           : `该段自己的定位标签（只有 ${range} 这几个，不是整份的）`),

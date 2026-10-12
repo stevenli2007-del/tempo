@@ -24,6 +24,8 @@
  *   ② 失败块的 token 从 `coveredTokens` 里扣掉（否则百分比偏高）；
  *   ③ 失败块的区间标签进 `missingLabels`，界面与模型都**点名**缺的是哪一段
  *      （"后面还有 1 段未纳入"在缺口位于中间时是假的）。
+ * - ④ 逐段调用的记录保留**原始编号**（第 N/**计划**总段数），不按"成功列表"重新
+ *   编号 —— 重新编号就与那次调用 user message 里写的"第 3/4 部分"对不上。
  */
 
 import { runStructured } from '@/lib/llm/run'
@@ -176,8 +178,8 @@ export async function synthesizeSummary(input: SynthesizeInput): Promise<Synthes
     )
 
     const digests: Array<{ label: string; locators: string[]; digest: ChunkDigest }> = []
-    /** 只有**成功**的块才计入覆盖（文件头第 ②③ 条）。 */
-    const succeeded: Array<{ locators: string[]; tokens: number }> = []
+    /** 只有**成功**的块才计入覆盖（文件头第 ②③ 条）。`index` 是原始计划里的序号。 */
+    const succeeded: Array<{ index: number; locators: string[]; tokens: number }> = []
     const failedLabels: string[] = []
 
     for (let i = 0; i < chunkResults.length; i += 1) {
@@ -207,7 +209,7 @@ export async function synthesizeSummary(input: SynthesizeInput): Promise<Synthes
       }
       if (parsed.dropped > 0) dropped += parsed.dropped
       digests.push({ label: chunk.label, locators: chunk.locators, digest: parsed.digest })
-      succeeded.push({ locators: chunk.locators, tokens: chunk.tokens })
+      succeeded.push({ index: chunk.index, locators: chunk.locators, tokens: chunk.tokens })
     }
 
     if (digests.length === 0) {
@@ -222,7 +224,13 @@ export async function synthesizeSummary(input: SynthesizeInput): Promise<Synthes
     // ---------- 覆盖事实按**成功块**重算 ----------
     // 🔴 `narrowCoverage` 一次做完三件事（白名单 / token / 缺口点名），
     // 缺一件就会报得比实际乐观 —— 见 `prompt.ts` 里的说明与文件头 ①②③。
-    coverage = narrowCoverage(coverage, { succeededChunks: succeeded, failedLabels })
+    // ④（第三轮复审）逐段调用记录保留**原始编号**：`chunkTotal` 是原始计划的块数
+    // （含失败的那些），否则界面会把"第 3/4 部分"显示成"第 2/3 部分"。
+    coverage = narrowCoverage(coverage, {
+      succeededChunks: succeeded,
+      failedLabels,
+      chunkTotal: input.plan.chunks.length,
+    })
     // 失败块的定位一个都不许出现在最终总结里。
     allowedLocators = coverage.locators
 

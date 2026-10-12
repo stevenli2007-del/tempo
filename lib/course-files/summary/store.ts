@@ -13,6 +13,7 @@
 import type {
   FileSummaryPayload,
   KeyTerm,
+  MapCall,
   MaterialType,
   SectionKind,
   SummaryCoverage,
@@ -236,9 +237,9 @@ function readCoverage(raw: unknown): SummaryCoverage | null {
     // 现编一句"后面还有 N 段" —— 缺口可能在中间，编出来就是假的。
     missingLabels: readStringList(record.missingLabels),
     locators: readStringList(record.locators),
-    // 逐段分组缺失 = 老行（或手改过的行）。**不**拿 `locators` 现编一份分组 ——
+    // 逐段调用记录缺失 = 老行（或手改过的行）。**不**拿 `locators` 现编一份 ——
     // 那会让界面把"全部标签合并版"当成每一次逐段调用实际收到的指令展示。
-    chunkLocators: readStringListList(record.chunkLocators),
+    mapCalls: readMapCalls(record.mapCalls),
     firstLocator: typeof record.firstLocator === 'string' ? record.firstLocator : null,
     lastLocator: typeof record.lastLocator === 'string' ? record.lastLocator : null,
     locatorKind:
@@ -248,12 +249,26 @@ function readCoverage(raw: unknown): SummaryCoverage | null {
   }
 }
 
-function readStringListList(raw: unknown): string[][] {
+/**
+ * 把 jsonb 读成"逐段调用"记录。
+ *
+ * 🔴 编号（`index` / `total`）**不猜**：字段不对就整条丢掉，绝不拿"在数组里的位置"
+ * 顶替 —— 那正是"第 3/4 部分被显示成第 2/3 部分"的来源（复审第三轮）。
+ * 少展示一次调用的指令，好过展示一条编号错的版本。
+ */
+function readMapCalls(raw: unknown): MapCall[] {
   if (!Array.isArray(raw)) return []
-  const out: string[][] = []
+  const out: MapCall[] = []
   for (const entry of raw) {
-    if (!Array.isArray(entry)) continue
-    out.push(entry.filter((item): item is string => typeof item === 'string'))
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+    const item = entry as Record<string, unknown>
+    if (typeof item.index !== 'number' || !Number.isInteger(item.index) || item.index < 0) continue
+    if (typeof item.total !== 'number' || !Number.isInteger(item.total) || item.total <= 0) continue
+    out.push({
+      index: item.index,
+      total: item.total,
+      locators: readStringList(item.locators),
+    })
   }
   return out
 }
