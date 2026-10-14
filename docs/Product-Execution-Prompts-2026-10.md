@@ -219,6 +219,76 @@
 - 改动：`prompt.ts`（`MapCall` 类型 / `toCoverage` / `narrowCoverage` / `mapStages` 用原始编号）、`synthesize.ts`（成功块带 `index` + 传 `chunkTotal`）、`store.ts`（`readMapCalls`）、`regress-summary-v2.ts`（+3 条）。
 - 自检：`regress:summary-v2` **74/74**，其中两条直接拿真实 user message 里的「第 N/M 部分」与展示的编号对；`regress:course-files` 109/109，其余回归全过；tsc / eslint / build 全绿。
 
+### 十、验收清单（Steven 逐条打勾）
+
+**A. 前置（严格照序）**
+
+1. Supabase Dashboard → SQL Editor → 跑 `supabase/migrations/20261010000000_summary_v2.sql`。**已跑**：2026-10-14 执行返回 `Success. No rows returned`（DDL 正常表现）。
+2. `git push` → Vercel Redeploy（本次没有新 env，普通部署即可）。
+3. 顺序不能反：先 SQL 后部署。**漏跑不报错**，但每次打开都重打模型（钱在漏且看不出），偏好也存不进去。
+
+**B. 迁移与 RLS（SQL Editor 里跑，看期望值）**
+
+```sql
+-- ① 三列都在（期望 3 行）
+select column_name from information_schema.columns
+where table_name = 'file_summaries' and column_name in ('prompt_version','prefs_key','coverage');
+
+-- ② RLS 打开（期望 t）
+select relrowsecurity from pg_class where relname = 'summary_preferences';
+```
+
+RLS 要验**两半**（⚠️ SQL Editor 默认是 `postgres` 角色、**绕过 RLS**，直接 `select` 看到行**不是** RLS 生效的证据）：
+
+```sql
+-- 先查自己的 user_id
+select id, email from public.profiles order by created_at desc limit 5;
+
+-- ③ 前一半：anon 必须读不到（期望 0 行）
+set local role anon;
+select count(*) from public.summary_preferences;
+reset role;
+
+-- ④ 后一半：真实用户看到自己的（把上面查到的 uuid 粘进 sub，别留占位符）
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"粘贴真实uuid"}';
+select count(*) from public.summary_preferences;
+reset role;
+```
+
+④ 的期望：不报错。还没在页面上存过偏好 → **0 行也正常**（RLS 的语义是"只能看到自己的"，没有自己的行就是 0）。
+想验得更狠：把 ④ 的 uuid 换成**另一个用户**的 → 仍 0 行 = 别人读不到你的。
+
+> ⚠️ 踩过的坑：`'{"sub":"<你的 user_id>"}'` 是**占位符**，直接跑会报
+> `22P02: invalid input syntax for type uuid` —— 必须换成真实 uuid。
+
+**C. 探针（真模型，会花钱，只跑一次）**
+
+`npm run probe:file-summary`。看这几行：
+
+- `抽取：… 定位=page · N 块` —— 定位不是"无"才能有页码引用。
+- `分块：single | chunked` —— 🔴 **大概率是 single**：分块阈值是 **24,000 tokens**（约 2.4 万中文字），普通 syllabus 到不了。**single 不代表没生效**。
+- `覆盖：全文已覆盖（第 1 页 – 第 N 页）`。
+- `类型：<materialType>` + 分节 `▸ 标题（kind）[...]`，方括号里是**页码引用**。
+- 安全类材料应有 `⚠️ 安全/易错` 行。
+
+**D. 页面手测（`/courses/[id]/files/[fileId]`）**
+
+1. **第一次打开会慢**（v1 旧缓存被判为不同版本 → 重算一次）；刷新第二次应秒开。
+2. 章节化呈现：标题分组 + 要点 + 术语 + 公式，**不是**旧的三段式。
+3. 材料里的**数字 / 单位 / 术语保留**；没有凭空出现的课本知识。
+4. 引用：章节后带页码（PDF）或"第 N 块"（docx，界面已注明限制）。
+5. 改偏好（详略 / emoji / 侧重）→ 保存**无红字提示**，且内容随档位变化（缓存随之失效重算）。
+6. 展开「本次用的指令」：短材料 1 节；长文是 **N 次逐段调用 + 1 节合并**，标题点名「第 i/N 次调用 · 只给了它 第 X 页 – 第 Y 页」。
+7. **上传资料走不了这个入口 = 已知未交付**（§五.3 / §七），不是缺陷。
+8. DevTools → Network / 日志：不应出现材料正文（ADR-026）。
+
+**E. 判定**
+
+- 通过：B 全为期望值 + C 无 ❌ + D 的 1–6、8 成立。
+- 不通过：把 B 的实际输出、C 的 `分块/覆盖` 两行、D 的具体现象贴回给 Bud。
+- chunked 路径若没触发（C 显示 single），它的正确性以 `npm run regress:summary-v2`（74/74）为准，不必为了凑长文造文件。
+
 ### 十一、Steven 拍板（2026-10-14）
 
 **① 指令面板 + 模板化偏好：保留**（第 5 条完整交付，不砍）。
